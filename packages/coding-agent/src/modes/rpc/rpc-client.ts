@@ -7,13 +7,29 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
+import type {
+	PromptDisposition,
+	QueuedInputDisposition,
+	SessionStats,
+	TurnModelOverride,
+} from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { ProviderProtocolConfig } from "../../core/provider-protocol.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+import type { RuntimeCompactionOverrides } from "../../core/settings-manager.ts";
+import type { ProjectTrustDecision } from "../../core/trust-manager.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
-import type { RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
+import type {
+	RpcAppendExternalCompactionPayload,
+	RpcAppendExternalTurnPayload,
+	RpcCommand,
+	RpcResponse,
+	RpcScopedModelEntry,
+	RpcSessionState,
+	RpcSlashCommand,
+} from "./rpc-types.ts";
 
 // ============================================================================
 // Types
@@ -199,24 +215,45 @@ export class RpcClient {
 		message: string,
 		images?: ImageContent[],
 		streamingBehavior?: "steer" | "followUp",
+		turnOptions?: {
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+		},
 	): Promise<PromptDisposition> {
-		const response = await this.send({ type: "prompt", message, images, streamingBehavior });
+		const response = await this.send({ type: "prompt", message, images, streamingBehavior, ...turnOptions });
 		return this.getData<{ disposition: PromptDisposition }>(response).disposition;
 	}
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
-	async steer(message: string, images?: ImageContent[]): Promise<QueuedInputDisposition> {
-		const response = await this.send({ type: "steer", message, images });
+	async steer(
+		message: string,
+		images?: ImageContent[],
+		turnOptions?: {
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+		},
+	): Promise<QueuedInputDisposition> {
+		const response = await this.send({ type: "steer", message, images, ...turnOptions });
 		return this.getData<{ disposition: QueuedInputDisposition }>(response).disposition;
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 */
-	async followUp(message: string, images?: ImageContent[]): Promise<QueuedInputDisposition> {
-		const response = await this.send({ type: "follow_up", message, images });
+	async followUp(
+		message: string,
+		images?: ImageContent[],
+		turnOptions?: {
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+		},
+	): Promise<QueuedInputDisposition> {
+		const response = await this.send({ type: "follow_up", message, images, ...turnOptions });
 		return this.getData<{ disposition: QueuedInputDisposition }>(response).disposition;
 	}
 
@@ -334,6 +371,58 @@ export class RpcClient {
 	}
 
 	/**
+	 * Apply in-memory runtime configuration overrides.
+	 */
+	async setRuntimeConfig(config: {
+		compaction?: RuntimeCompactionOverrides | null;
+		pendingModelSwitch?: TurnModelOverride | null;
+		provider?: Partial<ProviderProtocolConfig> | null;
+	}): Promise<{
+		compaction: {
+			overrides: RuntimeCompactionOverrides;
+			effective: {
+				enabled: boolean;
+				reserveTokens: number;
+				keepRecentTokens: number;
+				maxTokens?: number;
+				windowRatio?: number;
+				strategy?: "classic" | "fast";
+				reinjectFiles?: boolean;
+				historySnapshot?: boolean;
+			};
+		};
+		pendingModelSwitch: TurnModelOverride | null;
+		provider: ProviderProtocolConfig;
+	}> {
+		const response = await this.send({ type: "set_runtime_config", ...config });
+		return this.getData(response);
+	}
+
+	/**
+	 * Read current in-memory runtime configuration overrides and effective values.
+	 */
+	async getRuntimeConfig(): Promise<{
+		compaction: {
+			overrides: RuntimeCompactionOverrides;
+			effective: {
+				enabled: boolean;
+				reserveTokens: number;
+				keepRecentTokens: number;
+				maxTokens?: number;
+				windowRatio?: number;
+				strategy?: "classic" | "fast";
+				reinjectFiles?: boolean;
+				historySnapshot?: boolean;
+			};
+		};
+		pendingModelSwitch: TurnModelOverride | null;
+		provider: ProviderProtocolConfig;
+	}> {
+		const response = await this.send({ type: "get_runtime_config" });
+		return this.getData(response);
+	}
+
+	/**
 	 * Set auto-retry enabled/disabled.
 	 */
 	async setAutoRetry(enabled: boolean): Promise<void> {
@@ -424,9 +513,111 @@ export class RpcClient {
 	/**
 	 * Get the session entry tree.
 	 */
-	async getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
-		const response = await this.send({ type: "get_tree" });
+	async getTree(options?: {
+		expectedSessionId?: string;
+		slim?: boolean;
+		previewMaxChars?: number;
+	}): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
+		const response = await this.send({ type: "get_tree", ...options });
 		return this.getData<{ tree: SessionTreeNode[]; leafId: string | null }>(response);
+	}
+
+	/**
+	 * Navigate the session tree to a target entry.
+	 */
+	async navigateTree(
+		targetId: string,
+		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
+	): Promise<{
+		cancelled: boolean;
+		requestedTargetId: string;
+		leafId: string | null;
+		branchIds: string[];
+		sessionFile: string | null;
+	}> {
+		const response = await this.send({ type: "navigate_tree", targetId, ...options });
+		return this.getData(response);
+	}
+
+	/**
+	 * Set or clear a bookmark label on a session entry.
+	 */
+	async setLabel(targetId: string, label?: string | null): Promise<{ targetId: string; label: string | null }> {
+		const response = await this.send({ type: "set_label", targetId, label });
+		return this.getData(response);
+	}
+
+	/**
+	 * Reload extensions, skills, prompts, themes, and settings.
+	 */
+	async reload(): Promise<{ reloaded: true }> {
+		const response = await this.send({ type: "reload" });
+		return this.getData(response);
+	}
+
+	/**
+	 * List active loaded resource paths (extensions, commands, prompts, skills).
+	 */
+	async getPackageResources(): Promise<{ paths: string[] }> {
+		const response = await this.send({ type: "get_package_resources" });
+		return this.getData(response);
+	}
+
+	/**
+	 * Read current scoped models and configured enabledModels patterns.
+	 */
+	async getScopedModels(): Promise<{ scoped: RpcScopedModelEntry[]; enabledModels?: string[] }> {
+		const response = await this.send({ type: "get_scoped_models" });
+		return this.getData(response);
+	}
+
+	/**
+	 * Persist global enabledModels patterns.
+	 */
+	async setScopedModels(
+		patterns?: string[] | null,
+	): Promise<{ settingsFile: string; patterns: string[] | null; effective: "next-session" }> {
+		const response = await this.send({ type: "set_scoped_models", patterns });
+		return this.getData(response);
+	}
+
+	/**
+	 * Read project trust state for a working directory (defaults to session cwd).
+	 */
+	async getProjectTrust(
+		cwd?: string,
+	): Promise<{ cwd: string; entry: string | null; decision: ProjectTrustDecision; effectiveTrusted: boolean }> {
+		const response = await this.send({ type: "get_project_trust", cwd });
+		return this.getData(response);
+	}
+
+	/**
+	 * Save a project trust decision for a working directory (defaults to session cwd).
+	 */
+	async setProjectTrust(
+		decision: ProjectTrustDecision,
+		cwd?: string,
+	): Promise<{ cwd: string; entry: string; decision: ProjectTrustDecision }> {
+		const response = await this.send({ type: "set_project_trust", cwd, decision });
+		return this.getData(response);
+	}
+
+	/**
+	 * Append an externally executed turn (e.g., ACP backend) and sync the active branch.
+	 */
+	async appendExternalTurn(
+		payload: RpcAppendExternalTurnPayload,
+	): Promise<{ userId?: string; assistantId: string; assistantIds: string[] }> {
+		const response = await this.send({ type: "append_external_turn", ...payload });
+		return this.getData(response);
+	}
+
+	/**
+	 * Append an externally generated compaction entry and sync the active branch.
+	 */
+	async appendExternalCompaction(payload: RpcAppendExternalCompactionPayload): Promise<{ entryId: string }> {
+		const response = await this.send({ type: "append_external_compaction", ...payload });
+		return this.getData(response);
 	}
 
 	/**

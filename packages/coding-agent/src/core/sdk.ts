@@ -8,12 +8,19 @@ import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
+import {
+	type CapturedMessageMark,
+	type CapturedProviderRequest,
+	captureMessageMark,
+	estimateFixedPayloadTokens,
+} from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
+import { ProviderProtocolController, readEnvProviderProtocolConfig } from "./provider-protocol.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -331,19 +338,39 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
+	const lastProviderRequestRef: { current?: CapturedProviderRequest } = {};
+	const providerProtocol = new ProviderProtocolController(readEnvProviderProtocolConfig(), {
+		isOAuth: (provider) => modelRuntime.isUsingOAuth(provider),
+		appendDiagnosticEntry: (detail) => {
+			try {
+				sessionManager.appendCustomEntry("inkstone-provider-error", detail);
+			} catch {
+				// Best effort
+			}
+		},
+	});
+	modelRuntime.setDefaultCacheRetentionResolver((requestModel, explicit) =>
+		providerProtocol.resolveCacheRetention(requestModel, explicit),
+	);
+	let pendingRequestMark: CapturedMessageMark | undefined;
 	const cacheWarmer = new CacheWarmer(
 		modelRuntime,
 		sessionManager,
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
-	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
+	const buildRequestOptions = (
+		options: ModelsSimpleStreamOptions = {},
+		requestModel?: Model<any>,
+	): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
 		const headerRunner = extensionRunnerRef.current;
+		const autoCacheRetention = providerProtocol.resolveCacheRetention(requestModel, options.cacheRetention);
 		return {
 			...options,
+			...(autoCacheRetention ? { cacheRetention: autoCacheRetention } : {}),
 			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
 			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
 			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
@@ -371,12 +398,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			);
 		};
 	};
-	const transformProviderPayload = async (payload: unknown) => {
+	const transformProviderPayload: NonNullable<ModelsSimpleStreamOptions["onPayload"]> = async (
+		payload,
+		requestModel,
+	) => {
+		const protocolPayload = providerProtocol.transformPayload(payload, requestModel);
 		const runner = extensionRunnerRef.current;
-		if (!runner?.hasHandlers("before_provider_request")) return payload;
-		return runner.emitBeforeProviderRequest(payload);
+		const finalPayload = runner?.hasHandlers("before_provider_request")
+			? await runner.emitBeforeProviderRequest(protocolPayload)
+			: protocolPayload;
+		if (pendingRequestMark && finalPayload && typeof finalPayload === "object") {
+			lastProviderRequestRef.current = {
+				payload: finalPayload,
+				provider: requestModel.provider,
+				modelId: requestModel.id,
+				api: requestModel.api,
+				mark: pendingRequestMark,
+				fixedTokens: estimateFixedPayloadTokens(finalPayload),
+			};
+		} else {
+			lastProviderRequestRef.current = undefined;
+		}
+		pendingRequestMark = undefined;
+		return finalPayload;
 	};
 	const handleProviderResponse: NonNullable<ModelsSimpleStreamOptions["onResponse"]> = async (response) => {
+		providerProtocol.onResponse(response, agent.state.model);
 		const runner = extensionRunnerRef.current;
 		if (!runner?.hasHandlers("after_provider_response")) return;
 		await runner.emit({
@@ -389,6 +436,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		data,
 		model,
 	) => {
+		providerProtocol.onProviderStreamEvent(data, model);
 		const runner = extensionRunnerRef.current;
 		if (!runner?.hasHandlers("provider_stream_event")) return;
 		await runner.emit({
@@ -410,13 +458,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, options) => {
-			const requestOptions = buildRequestOptions(options);
+			const requestOptions = buildRequestOptions(options, model);
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
 			// the current transcript still extends the request's prefix. Agent state may
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
-			if (options?.sessionId === sessionManager.getSessionId()) {
+			if (
+				options?.sessionId === sessionManager.getSessionId() &&
+				(options.onPayload === undefined || options.onPayload === transformProviderPayload)
+			) {
 				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
 			return modelRuntime.streamSimple(model, context, requestOptions);
@@ -427,8 +478,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionId: sessionManager.getSessionId(),
 		transformContext: async (messages) => {
 			const runner = extensionRunnerRef.current;
-			if (!runner) return messages;
-			return runner.emitContext(messages);
+			const afterExtensions = runner ? await runner.emitContext(messages) : messages;
+			const transformed = providerProtocol.transformContext(afterExtensions);
+			pendingRequestMark = captureMessageMark(transformed.at(-1));
+			return transformed;
 		},
 		steeringMode: settingsManager.getSteeringMode(),
 		followUpMode: settingsManager.getFollowUpMode(),
@@ -468,6 +521,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		allowedToolNames,
 		excludedToolNames,
 		extensionRunnerRef,
+		lastProviderRequestRef,
+		providerProtocol,
 		sessionStartEvent: options.sessionStartEvent,
 	});
 

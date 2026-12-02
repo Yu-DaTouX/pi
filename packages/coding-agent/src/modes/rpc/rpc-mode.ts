@@ -12,6 +12,8 @@
  */
 
 import * as crypto from "node:crypto";
+import type { Message, Usage } from "@earendil-works/pi-ai";
+import { getAgentDir } from "../../config.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -25,6 +27,11 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import type { ProviderProtocolConfig } from "../../core/provider-protocol.ts";
+import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+import type { RuntimeCompactionOverrides } from "../../core/settings-manager.ts";
+import { ProjectTrustStore } from "../../core/trust-manager.ts";
+import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -35,6 +42,7 @@ import type {
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcResponse,
+	RpcScopedModelEntry,
 	RpcSessionState,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
@@ -47,6 +55,95 @@ export type {
 	RpcResponse,
 	RpcSessionState,
 } from "./rpc-types.ts";
+
+const DEFAULT_TREE_PREVIEW_MAX_CHARS = 1024;
+const SLIM_TREE_ENTRY_TEXT_KEYS = [
+	"summary",
+	"label",
+	"provider",
+	"modelId",
+	"thinkingLevel",
+	"name",
+	"customType",
+	"kind",
+	"targetId",
+] as const;
+
+function clipTreePreview(value: string, maxChars: number): string {
+	return value.length <= maxChars ? value : value.slice(0, maxChars);
+}
+
+function slimContentForTree(content: unknown, maxChars: number): unknown {
+	if (typeof content === "string") return clipTreePreview(content, maxChars);
+	if (!Array.isArray(content)) return content;
+	return content.map((block) => {
+		if (!block || typeof block !== "object") return block;
+		const rec = block as Record<string, unknown>;
+		if (rec.type === "text" && typeof rec.text === "string") {
+			return { type: "text", text: clipTreePreview(rec.text, maxChars) };
+		}
+		if (rec.type === "thinking" && typeof rec.thinking === "string") {
+			return {
+				type: "thinking",
+				thinking: clipTreePreview(rec.thinking, maxChars),
+				...(typeof rec.thinkingSignature === "string" ? { thinkingSignature: rec.thinkingSignature } : {}),
+			};
+		}
+		if (rec.type === "image" || rec.type === "image_url") {
+			return { type: rec.type };
+		}
+		return { type: typeof rec.type === "string" ? rec.type : "unknown" };
+	});
+}
+
+function slimEntryForTree(entry: SessionEntry, maxChars: number): SessionEntry {
+	const raw = entry as unknown as Record<string, unknown>;
+	const out: Record<string, unknown> = {
+		type: entry.type,
+		id: entry.id,
+		parentId: entry.parentId,
+		timestamp: entry.timestamp,
+	};
+	for (const key of SLIM_TREE_ENTRY_TEXT_KEYS) {
+		if (typeof raw[key] === "string") out[key] = clipTreePreview(raw[key], maxChars);
+	}
+	if ("content" in raw) out.content = slimContentForTree(raw.content, maxChars);
+	if (raw.message && typeof raw.message === "object" && !Array.isArray(raw.message)) {
+		const message = raw.message as Record<string, unknown>;
+		const slimMessage: Record<string, unknown> = {};
+		for (const key of ["role", "toolName", "command", "summary"] as const) {
+			if (typeof message[key] === "string") slimMessage[key] = clipTreePreview(message[key], maxChars);
+		}
+		if ("content" in message) slimMessage.content = slimContentForTree(message.content, maxChars);
+		out.message = slimMessage;
+	}
+	return out as unknown as SessionEntry;
+}
+
+function slimTreeNodes(roots: SessionTreeNode[], maxChars: number): SessionTreeNode[] {
+	const cloneNode = (node: SessionTreeNode): SessionTreeNode => ({
+		entry: slimEntryForTree(node.entry, maxChars),
+		children: [],
+		...(node.label !== undefined ? { label: node.label } : {}),
+		...(node.labelTimestamp !== undefined ? { labelTimestamp: node.labelTimestamp } : {}),
+	});
+	const result: SessionTreeNode[] = [];
+	const stack: Array<{ src: SessionTreeNode; dst: SessionTreeNode }> = [];
+	for (const root of roots) {
+		const dst = cloneNode(root);
+		result.push(dst);
+		stack.push({ src: root, dst });
+	}
+	while (stack.length > 0) {
+		const { src, dst } = stack.pop()!;
+		for (const child of src.children) {
+			const childDst = cloneNode(child);
+			dst.children.push(childDst);
+			stack.push({ src: child, dst: childDst });
+		}
+	}
+	return result;
+}
 
 /**
  * Run in RPC mode.
@@ -91,6 +188,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let activeCommands = 0;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
 	let signalCount = 0;
+	let persistedRuntimeCompaction: RuntimeCompactionOverrides | null | undefined;
+	let persistedRuntimeProvider: ProviderProtocolConfig | null | undefined;
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -323,6 +422,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		if (persistedRuntimeCompaction !== undefined) {
+			session.setRuntimeCompactionConfig(persistedRuntimeCompaction);
+		}
+		if (persistedRuntimeProvider !== undefined) {
+			session.setRuntimeProviderConfig(persistedRuntimeProvider);
+		}
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
@@ -416,6 +521,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					.prompt(command.message, {
 						images: command.images,
 						streamingBehavior: command.streamingBehavior,
+						model: command.model,
+						thinkingLevel: command.thinkingLevel,
+						automated: command.automated,
 						source: "rpc",
 						preflightResult: (disposition) => {
 							preflightSucceeded = true;
@@ -435,12 +543,22 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
-				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
+				const disposition = await session.steer(command.message, command.images, {
+					source: "rpc",
+					model: command.model,
+					thinkingLevel: command.thinkingLevel,
+					automated: command.automated,
+				});
 				return success(id, "steer", { disposition });
 			}
 
 			case "follow_up": {
-				const disposition = await session.followUp(command.message, command.images, { source: "rpc" });
+				const disposition = await session.followUp(command.message, command.images, {
+					source: "rpc",
+					model: command.model,
+					thinkingLevel: command.thinkingLevel,
+					automated: command.automated,
+				});
 				return success(id, "follow_up", { disposition });
 			}
 
@@ -558,6 +676,34 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "set_auto_compaction");
 			}
 
+			case "set_runtime_config": {
+				if (command.compaction !== undefined) {
+					session.setRuntimeCompactionConfig(command.compaction);
+					persistedRuntimeCompaction =
+						command.compaction === null ? null : session.getRuntimeCompactionConfig().overrides;
+				}
+				if (command.pendingModelSwitch !== undefined) {
+					session.setPendingModelSwitch(command.pendingModelSwitch);
+				}
+				if (command.provider !== undefined) {
+					const updated = session.setRuntimeProviderConfig(command.provider);
+					persistedRuntimeProvider = command.provider === null ? null : updated;
+				}
+				return success(id, "set_runtime_config", {
+					compaction: session.getRuntimeCompactionConfig(),
+					pendingModelSwitch: session.getPendingModelSwitch(),
+					provider: session.getRuntimeProviderConfig(),
+				});
+			}
+
+			case "get_runtime_config": {
+				return success(id, "get_runtime_config", {
+					compaction: session.getRuntimeCompactionConfig(),
+					pendingModelSwitch: session.getPendingModelSwitch(),
+					provider: session.getRuntimeProviderConfig(),
+				});
+			}
+
 			// =================================================================
 			// Retry
 			// =================================================================
@@ -657,7 +803,358 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_tree": {
 				const sessionManager = session.sessionManager;
-				return success(id, "get_tree", { tree: sessionManager.getTree(), leafId: sessionManager.getLeafId() });
+				if (
+					typeof command.expectedSessionId === "string" &&
+					command.expectedSessionId &&
+					command.expectedSessionId !== sessionManager.getSessionId()
+				) {
+					return error(id, "get_tree", "Session changed");
+				}
+				const rawTree = sessionManager.getTree();
+				const maxChars =
+					typeof command.previewMaxChars === "number" &&
+					Number.isFinite(command.previewMaxChars) &&
+					command.previewMaxChars > 0
+						? Math.floor(command.previewMaxChars)
+						: DEFAULT_TREE_PREVIEW_MAX_CHARS;
+				const tree = command.slim === true ? slimTreeNodes(rawTree, maxChars) : rawTree;
+				return success(id, "get_tree", { tree, leafId: sessionManager.getLeafId() });
+			}
+
+			case "navigate_tree": {
+				if (!session.isIdle) {
+					return error(id, "navigate_tree", "Session is busy");
+				}
+				const targetId = typeof command.targetId === "string" ? command.targetId : "";
+				if (!targetId) {
+					return error(id, "navigate_tree", "Missing targetId");
+				}
+				const outcome = await session.navigateTree(targetId, {
+					summarize: command.summarize === true,
+					customInstructions: command.customInstructions,
+					replaceInstructions: command.replaceInstructions,
+					label: command.label,
+				});
+				const branch = session.sessionManager.getBranch();
+				return success(id, "navigate_tree", {
+					cancelled: outcome.cancelled === true,
+					requestedTargetId: targetId,
+					leafId: session.sessionManager.getLeafId(),
+					branchIds: branch.map((entry) => entry.id),
+					sessionFile: session.sessionManager.getSessionFile() ?? null,
+				});
+			}
+
+			case "set_label": {
+				if (!session.isIdle) {
+					return error(id, "set_label", "Session is busy");
+				}
+				const targetId = typeof command.targetId === "string" ? command.targetId : "";
+				if (!targetId) {
+					return error(id, "set_label", "Missing targetId");
+				}
+				const label = typeof command.label === "string" ? command.label.trim() : "";
+				session.sessionManager.appendLabelChange(targetId, label || undefined);
+				return success(id, "set_label", { targetId, label: label || null });
+			}
+
+			case "reload": {
+				if (!session.isIdle) {
+					return error(id, "reload", "Session is busy");
+				}
+				await session.reload();
+				return success(id, "reload", { reloaded: true });
+			}
+
+			case "get_package_resources": {
+				const paths = new Set<string>();
+				for (const path of session.extensionRunner.getExtensionPaths()) {
+					if (path) paths.add(path);
+				}
+				for (const registered of session.extensionRunner.getRegisteredCommands()) {
+					const path = registered.sourceInfo?.path;
+					if (typeof path === "string" && path) paths.add(path);
+				}
+				for (const template of session.promptTemplates) {
+					const path = template.sourceInfo?.path;
+					if (typeof path === "string" && path) paths.add(path);
+				}
+				for (const skill of session.resourceLoader.getSkills().skills) {
+					const path = skill.sourceInfo?.path;
+					if (typeof path === "string" && path) paths.add(path);
+				}
+				return success(id, "get_package_resources", { paths: [...paths] });
+			}
+
+			case "get_scoped_models": {
+				const scoped: RpcScopedModelEntry[] = session.scopedModels.map((entry) => ({
+					provider: entry.model.provider,
+					id: entry.model.id,
+					name: entry.model.name ?? entry.model.id,
+					...(entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
+				}));
+				const enabledModels = session.settingsManager.getEnabledModels();
+				return success(id, "get_scoped_models", {
+					scoped,
+					...(enabledModels === undefined ? {} : { enabledModels }),
+				});
+			}
+
+			case "set_scoped_models": {
+				if (!session.isIdle) {
+					return error(id, "set_scoped_models", "Session is busy");
+				}
+				let normalized: string[] | undefined;
+				if (command.patterns === undefined || command.patterns === null) {
+					normalized = undefined;
+				} else if (Array.isArray(command.patterns)) {
+					if (command.patterns.length === 0) {
+						normalized = undefined;
+					} else {
+						if (command.patterns.some((item) => typeof item !== "string" || !item.trim())) {
+							return error(id, "set_scoped_models", "patterns must be an array of non-empty strings");
+						}
+						normalized = command.patterns.map((item) => item.trim());
+					}
+				} else {
+					return error(id, "set_scoped_models", "patterns must be an array of non-empty strings");
+				}
+				session.settingsManager.drainErrors();
+				session.settingsManager.setEnabledModels(normalized);
+				await session.settingsManager.flush();
+				const writeErrors = session.settingsManager.drainErrors().filter((entry) => entry.scope === "global");
+				if (writeErrors.length > 0) {
+					return error(id, "set_scoped_models", writeErrors[0].error.message);
+				}
+				return success(id, "set_scoped_models", {
+					settingsFile: session.settingsManager.getGlobalSettingsPath() ?? "",
+					patterns: normalized ?? null,
+					effective: "next-session" as const,
+				});
+			}
+
+			case "get_project_trust": {
+				const sessionCwd = session.sessionManager.getCwd();
+				const targetCwd = typeof command.cwd === "string" && command.cwd.trim() ? command.cwd : sessionCwd;
+				if (!targetCwd) {
+					return error(id, "get_project_trust", "Missing cwd");
+				}
+				const canonicalTarget = canonicalizePath(resolvePath(targetCwd));
+				const canonicalSession = sessionCwd ? canonicalizePath(resolvePath(sessionCwd)) : "";
+				const store = new ProjectTrustStore(getAgentDir());
+				const hit = store.getEntry(canonicalTarget);
+				const effectiveTrusted =
+					canonicalSession && pathsEqual(canonicalTarget, canonicalSession)
+						? session.settingsManager.isProjectTrusted()
+						: hit?.decision === true;
+				return success(id, "get_project_trust", {
+					cwd: canonicalTarget,
+					entry: hit?.path ?? null,
+					decision: hit?.decision ?? null,
+					effectiveTrusted,
+				});
+			}
+
+			case "set_project_trust": {
+				if (!session.isIdle) {
+					return error(id, "set_project_trust", "Session is busy");
+				}
+				const targetCwd =
+					typeof command.cwd === "string" && command.cwd.trim() ? command.cwd : session.sessionManager.getCwd();
+				if (!targetCwd) {
+					return error(id, "set_project_trust", "Missing cwd");
+				}
+				if (command.decision !== true && command.decision !== false && command.decision !== null) {
+					return error(id, "set_project_trust", "decision must be true, false, or null");
+				}
+				const canonicalTarget = canonicalizePath(resolvePath(targetCwd));
+				const store = new ProjectTrustStore(getAgentDir());
+				store.set(canonicalTarget, command.decision);
+				return success(id, "set_project_trust", {
+					cwd: canonicalTarget,
+					entry: canonicalTarget,
+					decision: command.decision,
+				});
+			}
+
+			case "append_external_turn": {
+				if (!session.isIdle) {
+					return error(id, "append_external_turn", "Session is busy");
+				}
+				const manager = session.sessionManager;
+				if (command.sessionId !== manager.getSessionId()) {
+					return error(id, "append_external_turn", "Session changed; external turn not written");
+				}
+				const list =
+					Array.isArray(command.steps) && command.steps.length > 0
+						? command.steps
+						: [
+								{
+									text: command.assistant ?? "",
+									tools: command.tools,
+									thinking: command.thinking,
+									thinkingMs: command.thinkingMs,
+									genTiming: command.genTiming,
+									timestamp: command.endedAt,
+								},
+							];
+				const validImages = Array.isArray(command.userImages)
+					? command.userImages.filter(
+							(item) =>
+								item &&
+								typeof item.data === "string" &&
+								item.data.length > 0 &&
+								typeof item.mimeType === "string" &&
+								item.mimeType.length > 0,
+						)
+					: [];
+				const continuation = command.continuation === true && command.user === undefined;
+				if (
+					(!continuation &&
+						(typeof command.user !== "string" || (!command.user.trim() && validImages.length === 0))) ||
+					typeof command.model !== "string" ||
+					!command.model ||
+					!Number.isFinite(command.startedAt) ||
+					!Number.isFinite(command.endedAt) ||
+					list.some((step) => !step || typeof step.text !== "string")
+				) {
+					return error(id, "append_external_turn", "Invalid external turn payload");
+				}
+				const before = manager.getLeafId();
+				let userId: string | undefined;
+				if (!continuation) {
+					const userContent = [
+						...(command.user ? [{ type: "text" as const, text: command.user }] : []),
+						...validImages.map((item) => ({
+							type: "image" as const,
+							data: item.data,
+							mimeType: item.mimeType,
+						})),
+					];
+					userId = manager.appendMessage({
+						role: "user",
+						content: userContent,
+						timestamp: command.startedAt,
+					});
+				}
+				const zeroUsage: Usage = {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				};
+				const provider =
+					typeof command.provider === "string" && command.provider ? command.provider : "antigravity";
+				const api = typeof command.api === "string" && command.api ? command.api : "antigravity-acp";
+				const assistantIds: string[] = [];
+				for (let index = 0; index < list.length; index++) {
+					const step = list[index];
+					const isLast = index === list.length - 1;
+					const stepTs = Number.isFinite(step.timestamp)
+						? (step.timestamp as number)
+						: isLast
+							? command.endedAt
+							: command.startedAt;
+					const assistantRecord: Record<string, unknown> = {
+						role: "assistant",
+						api,
+						provider,
+						model: command.model,
+						content: step.text ? [{ type: "text", text: step.text }] : [],
+						timestamp: stepTs,
+						stopReason: isLast
+							? command.status === "error"
+								? "error"
+								: command.status === "aborted"
+									? "aborted"
+									: "stop"
+							: "toolUse",
+						usage: zeroUsage,
+					};
+					if (isLast && typeof command.error === "string" && command.error) {
+						assistantRecord.errorMessage = command.error;
+					}
+					if (Array.isArray(step.tools) && step.tools.length > 0) {
+						assistantRecord.yanAntigravityTools = step.tools;
+					}
+					if (typeof step.thinking === "string" && step.thinking) {
+						assistantRecord.yanAntigravityThinking = step.thinking;
+					}
+					if (typeof step.thinkingMs === "number" && Number.isFinite(step.thinkingMs) && step.thinkingMs > 0) {
+						assistantRecord.yanAntigravityThinkingMs = step.thinkingMs;
+					}
+					if (step.genTiming && typeof step.genTiming === "object") {
+						assistantRecord.yanAntigravityGenTiming = step.genTiming;
+					}
+					if (isLast && command.timing && typeof command.timing === "object") {
+						assistantRecord.yanAntigravityTiming = {
+							...command.timing,
+							...(userId ? { logicalTurnId: userId } : {}),
+						};
+					}
+					if (isLast && command.antigravity && typeof command.antigravity === "object") {
+						assistantRecord.yanAntigravityTurn = command.antigravity;
+					}
+					const stepId = manager.appendMessage(assistantRecord as unknown as Message);
+					assistantIds.push(stepId);
+				}
+				const assistantId = assistantIds[assistantIds.length - 1];
+				if (before === null) manager.resetLeaf();
+				else manager.branch(before);
+				const outcome = await session.navigateTree(assistantId, { summarize: false });
+				if (outcome.cancelled || manager.getLeafId() !== assistantId) {
+					return error(id, "append_external_turn", "External turn written, but failed to sync session branch");
+				}
+				return success(id, "append_external_turn", {
+					...(userId ? { userId } : {}),
+					assistantId,
+					assistantIds,
+				});
+			}
+
+			case "append_external_compaction": {
+				if (!session.isIdle) {
+					return error(id, "append_external_compaction", "Session is busy");
+				}
+				const manager = session.sessionManager;
+				if (command.sessionId !== manager.getSessionId()) {
+					return error(id, "append_external_compaction", "Session changed; external compaction not written");
+				}
+				if (typeof command.summary !== "string" || !command.summary.trim()) {
+					return error(id, "append_external_compaction", "Compaction summary is empty");
+				}
+				const before = manager.getLeafId();
+				const kept =
+					typeof command.firstKeptEntryId === "string" && command.firstKeptEntryId
+						? command.firstKeptEntryId
+						: null;
+				const beforeTokens =
+					typeof command.tokensBefore === "number" &&
+					Number.isFinite(command.tokensBefore) &&
+					command.tokensBefore >= 0
+						? Math.round(command.tokensBefore)
+						: 0;
+				const entryId = manager.appendCompaction(
+					command.summary,
+					kept,
+					beforeTokens,
+					command.details,
+					true,
+					command.usage,
+				);
+				if (before === null) manager.resetLeaf();
+				else manager.branch(before);
+				const outcome = await session.navigateTree(entryId, { summarize: false });
+				if (outcome.cancelled || manager.getLeafId() !== entryId) {
+					return error(
+						id,
+						"append_external_compaction",
+						"External compaction written, but failed to sync session branch",
+					);
+				}
+				return success(id, "append_external_compaction", { entryId });
 			}
 
 			case "get_last_assistant_text": {

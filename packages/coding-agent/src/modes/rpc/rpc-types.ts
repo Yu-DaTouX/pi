@@ -6,12 +6,67 @@
  */
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ImageContent, Model } from "@earendil-works/pi-ai";
-import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
+import type { ImageContent, Model, Usage } from "@earendil-works/pi-ai";
+import type {
+	PromptDisposition,
+	QueuedInputDisposition,
+	SessionStats,
+	TurnModelOverride,
+} from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { ProviderProtocolConfig } from "../../core/provider-protocol.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+import type { RuntimeCompactionOverrides } from "../../core/settings-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import type { ProjectTrustDecision } from "../../core/trust-manager.ts";
+
+export interface RpcScopedModelEntry {
+	provider: string;
+	id: string;
+	name: string;
+	thinkingLevel?: ThinkingLevel;
+}
+
+export interface RpcExternalTurnStep {
+	text: string;
+	tools?: unknown[];
+	thinking?: string;
+	thinkingMs?: number;
+	genTiming?: Record<string, unknown>;
+	timestamp?: number;
+}
+
+export interface RpcAppendExternalTurnPayload {
+	sessionId: string;
+	continuation?: boolean;
+	user?: string;
+	userImages?: ImageContent[];
+	assistant?: string;
+	steps?: RpcExternalTurnStep[];
+	model: string;
+	provider?: string;
+	api?: string;
+	startedAt: number;
+	endedAt: number;
+	status?: string;
+	error?: string;
+	tools?: unknown[];
+	thinking?: string;
+	thinkingMs?: number;
+	timing?: Record<string, unknown>;
+	genTiming?: Record<string, unknown>;
+	antigravity?: Record<string, unknown>;
+}
+
+export interface RpcAppendExternalCompactionPayload {
+	sessionId: string;
+	summary: string;
+	firstKeptEntryId?: string;
+	tokensBefore?: number;
+	details?: unknown;
+	usage?: Usage;
+}
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -19,9 +74,34 @@ import type { SourceInfo } from "../../core/source-info.ts";
 
 export type RpcCommand =
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp";
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "steer";
+			message: string;
+			images?: ImageContent[];
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "follow_up";
+			message: string;
+			images?: ImageContent[];
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+	  }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
 	| { id?: string; type: "new_session"; parentSession?: string }
@@ -46,6 +126,14 @@ export type RpcCommand =
 	// Compaction
 	| { id?: string; type: "compact"; customInstructions?: string }
 	| { id?: string; type: "set_auto_compaction"; enabled: boolean }
+	| {
+			id?: string;
+			type: "set_runtime_config";
+			compaction?: RuntimeCompactionOverrides | null;
+			pendingModelSwitch?: TurnModelOverride | null;
+			provider?: Partial<ProviderProtocolConfig> | null;
+	  }
+	| { id?: string; type: "get_runtime_config" }
 
 	// Retry
 	| { id?: string; type: "set_auto_retry"; enabled: boolean }
@@ -63,7 +151,25 @@ export type RpcCommand =
 	| { id?: string; type: "clone" }
 	| { id?: string; type: "get_fork_messages" }
 	| { id?: string; type: "get_entries"; since?: string }
-	| { id?: string; type: "get_tree" }
+	| { id?: string; type: "get_tree"; expectedSessionId?: string; slim?: boolean; previewMaxChars?: number }
+	| {
+			id?: string;
+			type: "navigate_tree";
+			targetId: string;
+			summarize?: boolean;
+			customInstructions?: string;
+			replaceInstructions?: boolean;
+			label?: string;
+	  }
+	| { id?: string; type: "set_label"; targetId: string; label?: string | null }
+	| { id?: string; type: "reload" }
+	| { id?: string; type: "get_package_resources" }
+	| { id?: string; type: "get_scoped_models" }
+	| { id?: string; type: "set_scoped_models"; patterns?: string[] | null }
+	| { id?: string; type: "get_project_trust"; cwd?: string }
+	| { id?: string; type: "set_project_trust"; cwd?: string; decision: ProjectTrustDecision }
+	| ({ id?: string; type: "append_external_turn" } & RpcAppendExternalTurnPayload)
+	| ({ id?: string; type: "append_external_compaction" } & RpcAppendExternalCompactionPayload)
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
 
@@ -184,6 +290,52 @@ export type RpcResponse =
 	// Compaction
 	| { id?: string; type: "response"; command: "compact"; success: true; data: CompactionResult }
 	| { id?: string; type: "response"; command: "set_auto_compaction"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_runtime_config";
+			success: true;
+			data: {
+				compaction: {
+					overrides: RuntimeCompactionOverrides;
+					effective: {
+						enabled: boolean;
+						reserveTokens: number;
+						keepRecentTokens: number;
+						maxTokens?: number;
+						windowRatio?: number;
+						strategy?: "classic" | "fast";
+						reinjectFiles?: boolean;
+						historySnapshot?: boolean;
+					};
+				};
+				pendingModelSwitch: TurnModelOverride | null;
+				provider: ProviderProtocolConfig;
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_runtime_config";
+			success: true;
+			data: {
+				compaction: {
+					overrides: RuntimeCompactionOverrides;
+					effective: {
+						enabled: boolean;
+						reserveTokens: number;
+						keepRecentTokens: number;
+						maxTokens?: number;
+						windowRatio?: number;
+						strategy?: "classic" | "fast";
+						reinjectFiles?: boolean;
+						historySnapshot?: boolean;
+					};
+				};
+				pendingModelSwitch: TurnModelOverride | null;
+				provider: ProviderProtocolConfig;
+			};
+	  }
 
 	// Retry
 	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }
@@ -219,6 +371,82 @@ export type RpcResponse =
 			command: "get_tree";
 			success: true;
 			data: { tree: SessionTreeNode[]; leafId: string | null };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "navigate_tree";
+			success: true;
+			data: {
+				cancelled: boolean;
+				requestedTargetId: string;
+				leafId: string | null;
+				branchIds: string[];
+				sessionFile: string | null;
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_label";
+			success: true;
+			data: { targetId: string; label: string | null };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "reload";
+			success: true;
+			data: { reloaded: true };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_package_resources";
+			success: true;
+			data: { paths: string[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_scoped_models";
+			success: true;
+			data: { scoped: RpcScopedModelEntry[]; enabledModels?: string[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_scoped_models";
+			success: true;
+			data: { settingsFile: string; patterns: string[] | null; effective: "next-session" };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_project_trust";
+			success: true;
+			data: { cwd: string; entry: string | null; decision: ProjectTrustDecision; effectiveTrusted: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_project_trust";
+			success: true;
+			data: { cwd: string; entry: string; decision: ProjectTrustDecision };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "append_external_turn";
+			success: true;
+			data: { userId?: string; assistantId: string; assistantIds: string[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "append_external_compaction";
+			success: true;
+			data: { entryId: string };
 	  }
 	| {
 			id?: string;

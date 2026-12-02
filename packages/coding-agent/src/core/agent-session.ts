@@ -67,6 +67,7 @@ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
+	type CapturedProviderRequest,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
@@ -75,7 +76,11 @@ import {
 	estimateContextTokens,
 	estimateProjectedContextTokens,
 	estimateTokens,
+	FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE,
+	fastCompact,
+	fastCompactionFailureInfo,
 	generateBranchSummary,
+	isFastCompactionAbortError,
 	prepareCompaction,
 	shouldCompact,
 } from "./compaction/index.ts";
@@ -121,6 +126,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import type { ProviderProtocolConfig, ProviderProtocolController } from "./provider-protocol.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -136,6 +142,7 @@ import {
 	applyToolModifiers,
 	type CacheWarmingMode,
 	DEFAULT_TOOL_NAMES,
+	type RuntimeCompactionOverrides,
 	type SettingsManager,
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
@@ -225,6 +232,18 @@ export type AgentSessionEvent =
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	| {
+			type: "model_select";
+			model: Model<any>;
+			previousModel?: Model<any>;
+			source: "set" | "cycle" | "restore";
+	  }
+	| {
+			type: "pending_model_switch_applied";
+			target: TurnModelOverride;
+			applied: boolean;
+			error?: string;
+	  }
+	| {
 			type: "compaction_end";
 			reason: "manual" | "threshold" | "overflow";
 			result: CompactionResult | undefined;
@@ -309,6 +328,10 @@ export interface AgentSessionConfig {
 	baseToolsOverride?: Record<string, AgentTool>;
 	/** Mutable ref used by Agent to access the current ExtensionRunner */
 	extensionRunnerRef?: { current?: ExtensionRunner };
+	/** Mutable ref tracking the most recent session provider payload for cache-preserving compaction. */
+	lastProviderRequestRef?: { current?: CapturedProviderRequest };
+	/** Built-in provider protocol pipeline controller. */
+	providerProtocol?: ProviderProtocolController;
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -325,6 +348,12 @@ export interface ExtensionBindings {
 export type QueuedInputDisposition = "handled" | "queued";
 export type PromptDisposition = QueuedInputDisposition | "started";
 
+/** Per-turn or deferred model / thinking override. */
+export interface TurnModelOverride {
+	model?: { provider: string; modelId: string };
+	thinkingLevel?: ThinkingLevel;
+}
+
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
 	/** Whether to dispatch extension commands and expand skill commands and prompt templates (default: true) */
@@ -335,6 +364,12 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
+	/** Optional model override applied right before this turn starts. */
+	model?: { provider: string; modelId: string };
+	/** Optional thinking level override applied right before this turn starts. */
+	thinkingLevel?: ThinkingLevel;
+	/** Marks host-generated automated messages so they do not consume a user-deferred pending model switch. */
+	automated?: boolean;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
 }
@@ -450,6 +485,10 @@ export class AgentSession {
 	private _followUpMessages: string[] = [];
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+	/** Per-message turn overrides and automated markers for queued steer/followUp inputs. */
+	private _queuedTurnMeta = new WeakMap<AgentMessage, { override?: TurnModelOverride; automated?: boolean }>();
+	/** In-memory deferred model/thinking switch applied at the next user turn boundary or when the run settles. */
+	private _pendingModelSwitch: TurnModelOverride | null = null;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -459,6 +498,11 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _lastProviderRequestRef?: { current?: CapturedProviderRequest };
+	private _providerProtocol?: ProviderProtocolController;
+	private _fastCompactionFailures = 0;
+	private _fastCompactionLastFailureAt = 0;
+	private _pendingFastCompactionDiagnostic: Record<string, unknown> | undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -555,6 +599,8 @@ export class AgentSession {
 			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
+		this._lastProviderRequestRef = config.lastProviderRequestRef;
+		this._providerProtocol = config.providerProtocol;
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._usesDefaultTools = config.usesDefaultTools ?? false;
 		this._defaultToolModifiers = config.defaultToolModifiers ?? [];
@@ -1165,6 +1211,9 @@ export class AgentSession {
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
+		if (this.pendingMessageCount === 0 && this._pendingModelSwitch) {
+			await this._consumePendingModelSwitch();
+		}
 		this._isEmittingAgentSettled = true;
 		try {
 			const aborted = this._agentRunAbortRequested;
@@ -1222,6 +1271,14 @@ export class AgentSession {
 					this._emitQueueUpdate();
 				}
 			}
+			const queuedMeta = this._queuedTurnMeta.get(event.message);
+			if (queuedMeta) this._queuedTurnMeta.delete(event.message);
+			if (queuedMeta?.override) {
+				this._pendingModelSwitch = null;
+				await this._applyTurnModelOverride(queuedMeta.override);
+			} else if (!queuedMeta?.automated && this._pendingModelSwitch) {
+				await this._consumePendingModelSwitch();
+			}
 			// Normalize queued images at delivery, before events and persistence see the message,
 			// so they get the same resize as idle prompts with the current model's limits (#11738).
 			if (this._queuedMessagesWithImages.has(event.message)) {
@@ -1230,9 +1287,30 @@ export class AgentSession {
 			}
 		}
 
+		// Run built-in provider protocol post-processing before extensions/listeners/persistence see the final message.
+		if (event.type === "message_end" && this._providerProtocol) {
+			const updated = this._providerProtocol.onMessageEnd(event.message);
+			if (updated) {
+				this._replaceMessageInPlace(event.message, updated);
+			}
+		}
+
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		const willRetry = event.type === "agent_end" ? this._willRetryAfterAgentEnd(event) : false;
+		this._emit(event.type === "agent_end" ? { ...event, willRetry } : event);
+		if (event.type === "agent_end" && !willRetry && this.pendingMessageCount === 0 && this._pendingModelSwitch) {
+			let endedWithError = false;
+			for (let i = event.messages.length - 1; i >= 0; i--) {
+				if (event.messages[i].role === "assistant") {
+					endedWithError = (event.messages[i] as AssistantMessage).stopReason === "error";
+					break;
+				}
+			}
+			if (!endedWithError) {
+				await this._consumePendingModelSwitch();
+			}
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -2233,6 +2311,19 @@ export class AgentSession {
 				await this._queuePrompt(prepared.text, prepared.images, options);
 				return;
 			}
+			const explicitOverride = this._extractTurnOverride(options);
+			if (explicitOverride) {
+				this._pendingModelSwitch = null;
+				const applied = await this._applyTurnModelOverride(explicitOverride);
+				if (!applied.ok) {
+					throw new Error(applied.error ?? "Failed to apply per-turn model override");
+				}
+			} else if (!options?.automated && this._pendingModelSwitch) {
+				const applied = await this._consumePendingModelSwitch();
+				if (applied && !applied.ok) {
+					throw new Error(applied.error ?? "Failed to apply pending model switch");
+				}
+			}
 			await this._validateModelAndAuth();
 		} finally {
 			this._promptPreflightCount--;
@@ -2317,10 +2408,12 @@ export class AgentSession {
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
+		const override = this._extractTurnOverride(options);
+		const meta = override || options.automated ? { override, automated: options.automated } : undefined;
 		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
+			await this._queueFollowUp(text, images, meta);
 		} else {
-			await this._queueSteer(text, images);
+			await this._queueSteer(text, images, meta);
 		}
 		options.preflightResult?.("queued");
 	}
@@ -2390,6 +2483,7 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
 		source: InputSource,
+		meta?: { override?: TurnModelOverride; automated?: boolean },
 	): Promise<QueuedInputDisposition> {
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2407,9 +2501,9 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
+			await this._queueSteer(expandedText, processedInput.images, meta);
 		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
+			await this._queueFollowUp(expandedText, processedInput.images, meta);
 		}
 		return "queued";
 	}
@@ -2420,15 +2514,22 @@ export class AgentSession {
 	 * before the next LLM call.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * @param images Optional image attachments to include with the message
-	 * @param options Input source; defaults to interactive
+	 * @param options Input source and optional per-turn override; defaults to interactive
 	 * @throws Error if text is an extension command
 	 */
 	async steer(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: {
+			source?: InputSource;
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+		},
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+		const override = this._extractTurnOverride(options);
+		const meta = override || options?.automated ? { override, automated: options?.automated } : undefined;
+		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive", meta);
 	}
 
 	/**
@@ -2436,21 +2537,32 @@ export class AgentSession {
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * @param images Optional image attachments to include with the message
-	 * @param options Input source; defaults to interactive
+	 * @param options Input source and optional per-turn override; defaults to interactive
 	 * @throws Error if text is an extension command
 	 */
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: {
+			source?: InputSource;
+			model?: { provider: string; modelId: string };
+			thinkingLevel?: ThinkingLevel;
+			automated?: boolean;
+		},
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+		const override = this._extractTurnOverride(options);
+		const meta = override || options?.automated ? { override, automated: options?.automated } : undefined;
+		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive", meta);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueSteer(
+		text: string,
+		images?: ImageContent[],
+		meta?: { override?: TurnModelOverride; automated?: boolean },
+	): Promise<void> {
 		this._steeringMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -2459,13 +2571,18 @@ export class AgentSession {
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
+		if (meta) this._queuedTurnMeta.set(message, meta);
 		this.agent.steer(message);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueFollowUp(
+		text: string,
+		images?: ImageContent[],
+		meta?: { override?: TurnModelOverride; automated?: boolean },
+	): Promise<void> {
 		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -2474,7 +2591,72 @@ export class AgentSession {
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
+		if (meta) this._queuedTurnMeta.set(message, meta);
 		this.agent.followUp(message);
+	}
+
+	getPendingModelSwitch(): TurnModelOverride | null {
+		return this._pendingModelSwitch ? structuredClone(this._pendingModelSwitch) : null;
+	}
+
+	setPendingModelSwitch(target: TurnModelOverride | null): void {
+		if (!target || (!target.model && !target.thinkingLevel)) {
+			this._pendingModelSwitch = null;
+			return;
+		}
+		this._pendingModelSwitch = {
+			...(target.model ? { model: { provider: target.model.provider, modelId: target.model.modelId } } : {}),
+			...(target.thinkingLevel ? { thinkingLevel: target.thinkingLevel } : {}),
+		};
+	}
+
+	private _extractTurnOverride(options?: {
+		model?: { provider: string; modelId: string };
+		thinkingLevel?: ThinkingLevel;
+	}): TurnModelOverride | undefined {
+		const model =
+			options?.model?.provider && options?.model?.modelId
+				? { provider: options.model.provider, modelId: options.model.modelId }
+				: undefined;
+		const thinkingLevel = options?.thinkingLevel;
+		if (!model && !thinkingLevel) return undefined;
+		return {
+			...(model ? { model } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
+		};
+	}
+
+	private async _applyTurnModelOverride(override: TurnModelOverride): Promise<{ ok: boolean; error?: string }> {
+		if (override.model) {
+			const models = this._modelRuntime.getAvailableSnapshot();
+			const found = models.find((m) => m.provider === override.model!.provider && m.id === override.model!.modelId);
+			if (!found) {
+				return { ok: false, error: `Model not found: ${override.model.provider}/${override.model.modelId}` };
+			}
+			try {
+				await this.setModel(found);
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		if (override.thinkingLevel) {
+			this.setThinkingLevel(override.thinkingLevel);
+		}
+		return { ok: true };
+	}
+
+	private async _consumePendingModelSwitch(): Promise<{ ok: boolean; error?: string } | undefined> {
+		const target = this._pendingModelSwitch;
+		if (!target) return undefined;
+		this._pendingModelSwitch = null;
+		const result = await this._applyTurnModelOverride(target);
+		this._emit({
+			type: "pending_model_switch_applied",
+			target,
+			applied: result.ok,
+			...(result.error ? { error: result.error } : {}),
+		});
+		return result;
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2690,6 +2872,12 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		this._emit({
+			type: "model_select",
+			model: nextModel,
+			previousModel,
+			source,
+		});
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -2937,16 +3125,83 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	private static readonly FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES = 3;
+	private static readonly FAST_COMPACTION_CIRCUIT_RETRY_MS = 10 * 60 * 1000;
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
+		branchEntries: SessionEntry[],
 		model: Model<any>,
 		customInstructions: string | undefined,
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
+		this._pendingFastCompactionDiagnostic = undefined;
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
+		const retrySettings = this.settingsManager.getRetrySettings();
+		const retryCallbacks = this._summarizationRetryCallbacks({ source: "compaction", reason });
+
+		if (preparation.settings.strategy === "fast") {
+			const startedAt = Date.now();
+			const circuitOpen =
+				this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
+				startedAt - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS;
+			if (circuitOpen) {
+				this._pendingFastCompactionDiagnostic = {
+					path: "pi-default",
+					category: "circuit-open",
+					message: `${this._fastCompactionFailures} consecutive failures`,
+					consecutiveFailures: this._fastCompactionFailures,
+					chunks: 0,
+					calls: 0,
+					ms: 0,
+				};
+			} else {
+				try {
+					const fastResult = await fastCompact({
+						preparation,
+						branchEntries,
+						model: request.model,
+						apiKey: request.apiKey,
+						headers: request.headers,
+						env: request.env,
+						customInstructions,
+						signal,
+						thinkingLevel: request.thinkingLevel,
+						streamFn: this.agent.streamFunction,
+						retry: retrySettings,
+						callbacks: retryCallbacks,
+						sessionId: this.sessionId,
+						sessionFile: this.sessionFile,
+						cwd: this._cwd,
+						reason,
+						lastRequest: this._lastProviderRequestRef?.current,
+					});
+					this._fastCompactionFailures = 0;
+					return fastResult;
+				} catch (error) {
+					if (signal.aborted || isFastCompactionAbortError(error)) {
+						throw error;
+					}
+					this._fastCompactionFailures++;
+					this._fastCompactionLastFailureAt = Date.now();
+					const failure = fastCompactionFailureInfo(error);
+					this._pendingFastCompactionDiagnostic = {
+						path: "pi-default",
+						category: failure.category,
+						message: failure.message,
+						consecutiveFailures: this._fastCompactionFailures,
+						chunks: 0,
+						calls: 0,
+						...(failure.usage ? { usage: failure.usage } : {}),
+						ms: Date.now() - startedAt,
+					};
+				}
+			}
+		}
+
 		return compact(
 			preparation,
 			request.model,
@@ -2957,10 +3212,23 @@ export class AgentSession {
 			request.thinkingLevel,
 			this.agent.streamFunction,
 			request.env,
-			this.settingsManager.getRetrySettings(),
-			this._summarizationRetryCallbacks({ source: "compaction", reason }),
+			retrySettings,
+			retryCallbacks,
 			undefined, // sessionId
 		);
+	}
+
+	private _finalizeBuiltInCompactionState(fromExtension: boolean): void {
+		if (this._lastProviderRequestRef) {
+			this._lastProviderRequestRef.current = undefined;
+		}
+		const note = this._pendingFastCompactionDiagnostic;
+		this._pendingFastCompactionDiagnostic = undefined;
+		if (note && !fromExtension) {
+			const entryId = this.sessionManager.appendCustomEntry(FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE, note);
+			const entry = this.sessionManager.getEntry(entryId);
+			if (entry) this._emit({ type: "entry_appended", entry });
+		}
 	}
 
 	private _clearManualCompactionState(): void {
@@ -3050,6 +3318,7 @@ export class AgentSession {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
 					preparation,
+					pathEntries,
 					model,
 					customInstructions,
 					this._compactionAbortController.signal,
@@ -3067,6 +3336,7 @@ export class AgentSession {
 			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._finalizeBuiltInCompactionState(fromExtension);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -3379,6 +3649,7 @@ export class AgentSession {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
 					preparation,
+					pathEntries,
 					model,
 					undefined,
 					abortController.signal,
@@ -3393,6 +3664,7 @@ export class AgentSession {
 			abortController.signal.throwIfAborted();
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._finalizeBuiltInCompactionState(fromExtension);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -3471,6 +3743,33 @@ export class AgentSession {
 	/** Whether auto-compaction is enabled */
 	get autoCompactionEnabled(): boolean {
 		return this.settingsManager.getCompactionEnabled();
+	}
+
+	/** Apply in-memory runtime compaction overrides without mutating global or project settings files. */
+	setRuntimeCompactionConfig(patch: RuntimeCompactionOverrides | null): void {
+		this.settingsManager.setRuntimeCompactionOverrides(patch);
+	}
+
+	/** Apply in-memory runtime provider protocol overrides (diagnostics, fastMode, thinkingDisplay, nativeWebSearch, parallelToolCalls, cacheRetentionPolicy). */
+	setRuntimeProviderConfig(patch: Partial<ProviderProtocolConfig> | null): ProviderProtocolConfig {
+		if (!this._providerProtocol) return {};
+		return this._providerProtocol.setConfig(patch);
+	}
+
+	/** Read active runtime provider protocol configuration. */
+	getRuntimeProviderConfig(): ProviderProtocolConfig {
+		return this._providerProtocol?.getConfig() ?? {};
+	}
+
+	/** Read active runtime compaction overrides and resolved settings for the current model. */
+	getRuntimeCompactionConfig(): {
+		overrides: RuntimeCompactionOverrides;
+		effective: ReturnType<SettingsManager["getCompactionSettings"]>;
+	} {
+		return {
+			overrides: this.settingsManager.getRuntimeCompactionOverrides(),
+			effective: this.settingsManager.getCompactionSettings(this.model),
+		};
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
