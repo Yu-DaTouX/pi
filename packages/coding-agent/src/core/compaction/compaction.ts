@@ -117,10 +117,17 @@ export interface CompactionResult<T = unknown> {
 // Types
 // ============================================================================
 
+export type CompactionStrategy = "classic" | "fast";
+
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
 	keepRecentTokens: number;
+	maxTokens?: number;
+	windowRatio?: number;
+	strategy?: CompactionStrategy;
+	reinjectFiles?: boolean;
+	historySnapshot?: boolean;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
@@ -262,11 +269,31 @@ export function estimateProjectedContextTokens(
 }
 
 /**
+ * Compute the effective context token threshold at which automatic compaction triggers.
+ */
+export function effectiveCompactionThreshold(contextWindow: number, settings: CompactionSettings): number {
+	let threshold = contextWindow - settings.reserveTokens;
+	if (contextWindow <= 0) return threshold;
+	if (
+		typeof settings.windowRatio === "number" &&
+		Number.isFinite(settings.windowRatio) &&
+		settings.windowRatio > 0 &&
+		settings.windowRatio <= 1
+	) {
+		threshold = Math.min(threshold, Math.floor(contextWindow * settings.windowRatio));
+	}
+	if (typeof settings.maxTokens === "number" && Number.isFinite(settings.maxTokens) && settings.maxTokens > 0) {
+		threshold = Math.min(threshold, Math.floor(settings.maxTokens));
+	}
+	return threshold;
+}
+
+/**
  * Check if compaction should trigger based on context usage.
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
-	return contextTokens > contextWindow - settings.reserveTokens;
+	return contextTokens > effectiveCompactionThreshold(contextWindow, settings);
 }
 
 // ============================================================================
@@ -772,8 +799,10 @@ export interface CompactionPreparation {
 	previousSummary?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
-	/** Compaction settions from settings.jsonl	*/
+	/** Compaction settings from settings.json and runtime overrides */
 	settings: CompactionSettings;
+	/** Measured-to-estimated token ratio derived from the latest provider usage, when available */
+	tokenScale?: number;
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -788,11 +817,22 @@ function findProjectedTurnStartIndex(entries: ProjectedSessionEntry[], entryInde
 	return -1;
 }
 
+function estimateTokenScale(projection: SessionProjection, estimate: ContextUsageEstimate): number {
+	if (estimate.lastUsageIndex === null || !(estimate.usageTokens > 0)) return 1;
+	let rawEstimated = 0;
+	for (let i = 0; i <= estimate.lastUsageIndex; i++) {
+		rawEstimated += estimateTokens(projection.messages[i]);
+	}
+	if (!(rawEstimated > 0)) return 1;
+	return Math.min(4, Math.max(1, estimate.usageTokens / rawEstimated));
+}
+
 function findProjectedCutPoint(
 	entries: ProjectedSessionEntry[],
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	tokenScale = 1,
 ): CutPointResult {
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
@@ -807,7 +847,8 @@ function findProjectedCutPoint(
 	let exceededBudget = false;
 	let cutIndex = cutPoints[0];
 	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		const rawTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		const messageTokens = rawTokens === 0 ? 0 : Math.ceil(rawTokens * tokenScale);
 		if (messageTokens === 0) continue;
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
@@ -883,8 +924,16 @@ export function prepareCompaction(
 		boundaryStart = prevCompactionIndex + 1;
 	}
 	const boundaryEnd = projectedEntries.length;
-	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const estimate = estimateProjectedContextTokens(projection, pathEntries);
+	const tokensBefore = estimate.tokens;
+	const tokenScale = settings.strategy === "fast" ? estimateTokenScale(projection, estimate) : 1;
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		settings.keepRecentTokens,
+		tokenScale,
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;
@@ -921,6 +970,7 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
+		...(tokenScale !== 1 ? { tokenScale } : {}),
 	};
 }
 

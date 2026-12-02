@@ -2,7 +2,7 @@ import { type Static, type TSchemaOptions, Type } from "typebox";
 import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 
-function nonNegativeSafeInteger(options: { default?: number } = {}) {
+function nonNegativeSafeInteger(options: TSchemaOptions = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
 }
 
@@ -15,10 +15,39 @@ const CompactionModelOverrideSchema = Type.Object({
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger()),
 });
 
+const CompactionStrategySchema = Type.Union([Type.Literal("classic"), Type.Literal("fast")]);
+
 const CompactionSettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),
+	maxTokens: Type.Optional(
+		nonNegativeSafeInteger({
+			description: "Maximum context tokens before automatic compaction triggers.",
+		}),
+	),
+	windowRatio: Type.Optional(
+		Type.Number({
+			exclusiveMinimum: 0,
+			maximum: 1,
+			description: "Maximum fraction of contextWindow before automatic compaction triggers.",
+		}),
+	),
+	strategy: Type.Optional(
+		Type.Union([Type.Literal("classic"), Type.Literal("fast")], {
+			description: "Built-in compaction summarization strategy.",
+		}),
+	),
+	reinjectFiles: Type.Optional(
+		Type.Boolean({
+			description: "Re-read and attach recently used project files when using the fast compaction strategy.",
+		}),
+	),
+	historySnapshot: Type.Optional(
+		Type.Boolean({
+			description: "Append redacted compacted history to a sibling .history.txt file when using the fast strategy.",
+		}),
+	),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
@@ -489,6 +518,7 @@ export const SettingsSchema = Type.Object(
 
 type SettingsInput = Static<typeof SettingsSchema>;
 
+export type CompactionStrategy = Static<typeof CompactionStrategySchema>;
 export interface CompactionModelOverride extends Static<typeof CompactionModelOverrideSchema> {}
 export interface CompactionSettings extends Static<typeof CompactionSettingsSchema> {}
 export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}

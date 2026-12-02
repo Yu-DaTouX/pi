@@ -13,6 +13,7 @@ import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
 	CacheWarmingMode,
 	CompactionModelOverride,
+	CompactionStrategy,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
@@ -34,6 +35,7 @@ export type {
 	CodemodeSettings,
 	CompactionModelOverride,
 	CompactionSettings,
+	CompactionStrategy,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	ImageSettings,
@@ -271,12 +273,59 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+export interface RuntimeCompactionOverrides {
+	enabled?: boolean;
+	reserveTokens?: number;
+	keepRecentTokens?: number;
+	maxTokens?: number | null;
+	windowRatio?: number | null;
+	strategy?: CompactionStrategy;
+	reinjectFiles?: boolean;
+	historySnapshot?: boolean;
+}
+
+function readEnvCompactionOverrides(): RuntimeCompactionOverrides {
+	const overrides: RuntimeCompactionOverrides = {};
+	const strategy = process.env.PI_COMPACTION_STRATEGY?.trim();
+	if (strategy === "classic" || strategy === "fast") {
+		overrides.strategy = strategy;
+	}
+	const rawMaxTokens = process.env.PI_COMPACTION_MAX_TOKENS?.trim();
+	if (rawMaxTokens) {
+		const parsed = Number(rawMaxTokens);
+		if (Number.isFinite(parsed) && parsed > 0) {
+			overrides.maxTokens = Math.floor(parsed);
+		}
+	}
+	const rawWindowRatio = process.env.PI_COMPACTION_WINDOW_RATIO?.trim();
+	if (rawWindowRatio) {
+		const parsed = Number(rawWindowRatio);
+		if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1) {
+			overrides.windowRatio = parsed;
+		}
+	}
+	const rawReinject = process.env.PI_COMPACTION_REINJECT?.trim();
+	if (rawReinject === "0" || rawReinject === "false") {
+		overrides.reinjectFiles = false;
+	} else if (rawReinject === "1" || rawReinject === "true") {
+		overrides.reinjectFiles = true;
+	}
+	const rawSnapshot = process.env.PI_COMPACTION_HISTORY_SNAPSHOT?.trim();
+	if (rawSnapshot === "0" || rawSnapshot === "false") {
+		overrides.historySnapshot = false;
+	} else if (rawSnapshot === "1" || rawSnapshot === "true") {
+		overrides.historySnapshot = true;
+	}
+	return overrides;
+}
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
 	private projectSettings: Settings;
 	private settings: Settings;
 	private projectTrusted: boolean;
+	private runtimeCompactionOverrides: RuntimeCompactionOverrides = readEnvCompactionOverrides();
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
@@ -478,6 +527,10 @@ export class SettingsManager {
 
 	getGlobalSettings(): Settings {
 		return structuredClone(this.globalSettings);
+	}
+
+	getGlobalSettingsPath(): string | undefined {
+		return this.settingsPaths.global;
 	}
 
 	getProjectSettings(): Settings {
@@ -847,7 +900,11 @@ export class SettingsManager {
 	}
 
 	getCompactionEnabled(): boolean {
-		return this.settings.compaction?.enabled ?? SETTINGS_DEFAULTS.compaction.enabled;
+		return (
+			this.runtimeCompactionOverrides.enabled ??
+			this.settings.compaction?.enabled ??
+			SETTINGS_DEFAULTS.compaction.enabled
+		);
 	}
 
 	setCompactionEnabled(enabled: boolean): void {
@@ -859,10 +916,58 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getRuntimeCompactionOverrides(): RuntimeCompactionOverrides {
+		return { ...this.runtimeCompactionOverrides };
+	}
+
+	setRuntimeCompactionOverrides(patch: RuntimeCompactionOverrides | null): void {
+		if (patch === null) {
+			this.runtimeCompactionOverrides = {};
+			return;
+		}
+		const next: RuntimeCompactionOverrides = { ...this.runtimeCompactionOverrides };
+		if (patch.enabled !== undefined) next.enabled = patch.enabled;
+		if (patch.reserveTokens !== undefined && Number.isSafeInteger(patch.reserveTokens) && patch.reserveTokens >= 0) {
+			next.reserveTokens = patch.reserveTokens;
+		}
+		if (
+			patch.keepRecentTokens !== undefined &&
+			Number.isSafeInteger(patch.keepRecentTokens) &&
+			patch.keepRecentTokens >= 0
+		) {
+			next.keepRecentTokens = patch.keepRecentTokens;
+		}
+		if (patch.maxTokens === null) {
+			delete next.maxTokens;
+		} else if (typeof patch.maxTokens === "number" && Number.isFinite(patch.maxTokens) && patch.maxTokens > 0) {
+			next.maxTokens = Math.floor(patch.maxTokens);
+		}
+		if (patch.windowRatio === null) {
+			delete next.windowRatio;
+		} else if (
+			typeof patch.windowRatio === "number" &&
+			Number.isFinite(patch.windowRatio) &&
+			patch.windowRatio > 0 &&
+			patch.windowRatio <= 1
+		) {
+			next.windowRatio = patch.windowRatio;
+		}
+		if (patch.strategy === "classic" || patch.strategy === "fast") {
+			next.strategy = patch.strategy;
+		}
+		if (patch.reinjectFiles !== undefined) next.reinjectFiles = patch.reinjectFiles;
+		if (patch.historySnapshot !== undefined) next.historySnapshot = patch.historySnapshot;
+		this.runtimeCompactionOverrides = next;
+	}
+
 	private getCompactionTokenSetting(
 		field: keyof CompactionModelOverride,
 		model?: Pick<Model<string>, "provider" | "id">,
 	): number {
+		const runtimeOverride = this.runtimeCompactionOverrides[field];
+		if (runtimeOverride !== undefined) {
+			return runtimeOverride;
+		}
 		const compaction = this.settings.compaction;
 		const ordinary = compaction?.[field];
 		if (ordinary !== undefined && (typeof ordinary !== "number" || !Number.isSafeInteger(ordinary) || ordinary < 0)) {
@@ -895,16 +1000,47 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
-	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
+	/** Resolve each compaction setting through runtime override, model override, ordinary setting, then built-in default. */
 	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
 		enabled: boolean;
 		reserveTokens: number;
 		keepRecentTokens: number;
+		maxTokens?: number;
+		windowRatio?: number;
+		strategy?: CompactionStrategy;
+		reinjectFiles?: boolean;
+		historySnapshot?: boolean;
 	} {
+		const compaction = this.settings.compaction;
+		const maxTokens =
+			typeof this.runtimeCompactionOverrides.maxTokens === "number"
+				? this.runtimeCompactionOverrides.maxTokens
+				: typeof compaction?.maxTokens === "number" &&
+						Number.isFinite(compaction.maxTokens) &&
+						compaction.maxTokens > 0
+					? Math.floor(compaction.maxTokens)
+					: undefined;
+		const windowRatio =
+			typeof this.runtimeCompactionOverrides.windowRatio === "number"
+				? this.runtimeCompactionOverrides.windowRatio
+				: typeof compaction?.windowRatio === "number" &&
+						Number.isFinite(compaction.windowRatio) &&
+						compaction.windowRatio > 0 &&
+						compaction.windowRatio <= 1
+					? compaction.windowRatio
+					: undefined;
+		const strategy = this.runtimeCompactionOverrides.strategy ?? compaction?.strategy;
+		const reinjectFiles = this.runtimeCompactionOverrides.reinjectFiles ?? compaction?.reinjectFiles;
+		const historySnapshot = this.runtimeCompactionOverrides.historySnapshot ?? compaction?.historySnapshot;
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(model),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
+			...(maxTokens !== undefined ? { maxTokens } : {}),
+			...(windowRatio !== undefined ? { windowRatio } : {}),
+			...(strategy !== undefined ? { strategy } : {}),
+			...(reinjectFiles !== undefined ? { reinjectFiles } : {}),
+			...(historySnapshot !== undefined ? { historySnapshot } : {}),
 		};
 	}
 
