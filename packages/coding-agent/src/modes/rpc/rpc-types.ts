@@ -21,6 +21,13 @@ import type { RuntimeCompactionOverrides } from "../../core/settings-manager.ts"
 import type { SourceInfo } from "../../core/source-info.ts";
 import type { ProjectTrustDecision } from "../../core/trust-manager.ts";
 
+export type RpcEntryView = "preview" | "compaction" | "leaf";
+export type RpcProjectedEntry = Pick<SessionEntry, "type" | "id" | "parentId" | "timestamp"> & Record<string, unknown>;
+export type RpcFlatTreeNode = Pick<SessionTreeNode, "label" | "labelTimestamp"> & {
+	entry: RpcProjectedEntry;
+	parentId: string | null;
+};
+
 export interface RpcScopedModelEntry {
 	provider: string;
 	id: string;
@@ -150,8 +157,15 @@ export type RpcCommand =
 	| { id?: string; type: "fork"; entryId: string }
 	| { id?: string; type: "clone" }
 	| { id?: string; type: "get_fork_messages" }
-	| { id?: string; type: "get_entries"; since?: string }
-	| { id?: string; type: "get_tree"; expectedSessionId?: string; slim?: boolean; previewMaxChars?: number }
+	| { id?: string; type: "get_entries"; since?: string; expectedSessionId?: string; view?: RpcEntryView }
+	| {
+			id?: string;
+			type: "get_tree";
+			expectedSessionId?: string;
+			slim?: boolean;
+			flat?: boolean;
+			previewMaxChars?: number;
+	  }
 	| {
 			id?: string;
 			type: "navigate_tree";
@@ -363,14 +377,14 @@ export type RpcResponse =
 			type: "response";
 			command: "get_entries";
 			success: true;
-			data: { entries: SessionEntry[]; leafId: string | null };
+			data: { entries: SessionEntry[] | RpcProjectedEntry[]; leafId: string | null };
 	  }
 	| {
 			id?: string;
 			type: "response";
 			command: "get_tree";
 			success: true;
-			data: { tree: SessionTreeNode[]; leafId: string | null };
+			data: { tree: SessionTreeNode[] | RpcFlatTreeNode[]; leafId: string | null };
 	  }
 	| {
 			id?: string;

@@ -41,6 +41,8 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFlatTreeNode,
+	RpcProjectedEntry,
 	RpcResponse,
 	RpcScopedModelEntry,
 	RpcSessionState,
@@ -86,6 +88,7 @@ function slimContentForTree(content: unknown, maxChars: number): unknown {
 			return {
 				type: "thinking",
 				thinking: clipTreePreview(rec.thinking, maxChars),
+				...(rec.redacted === true ? { redacted: true } : {}),
 				...(typeof rec.thinkingSignature === "string" ? { thinkingSignature: rec.thinkingSignature } : {}),
 			};
 		}
@@ -96,9 +99,9 @@ function slimContentForTree(content: unknown, maxChars: number): unknown {
 	});
 }
 
-function slimEntryForTree(entry: SessionEntry, maxChars: number): SessionEntry {
+function slimEntryForTree(entry: SessionEntry, maxChars: number): RpcProjectedEntry {
 	const raw = entry as unknown as Record<string, unknown>;
-	const out: Record<string, unknown> = {
+	const out: RpcProjectedEntry = {
 		type: entry.type,
 		id: entry.id,
 		parentId: entry.parentId,
@@ -117,12 +120,45 @@ function slimEntryForTree(entry: SessionEntry, maxChars: number): SessionEntry {
 		if ("content" in message) slimMessage.content = slimContentForTree(message.content, maxChars);
 		out.message = slimMessage;
 	}
-	return out as unknown as SessionEntry;
+	return out;
+}
+
+function compactionHistoryEntry(entry: SessionEntry): RpcProjectedEntry {
+	const { type, id, parentId, timestamp } = entry;
+	const base = { type, id, parentId, timestamp };
+	if (entry.type === "compaction") return { ...base, summary: entry.summary, tokensBefore: entry.tokensBefore };
+	if (entry.type !== "message" || entry.message.role !== "assistant") return base;
+	const { role, stopReason, usage } = entry.message;
+	const external = entry.message as { yanAntigravityTurn?: { context?: { used?: number } } };
+	const used = external.yanAntigravityTurn?.context?.used;
+	return {
+		...base,
+		message: {
+			role,
+			stopReason,
+			...(usage && { usage: { input: usage.input, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite } }),
+			...(typeof used === "number" && { yanAntigravityTurn: { context: { used } } }),
+		},
+	};
+}
+
+function flatTreeNodes(roots: SessionTreeNode[], maxChars: number): RpcFlatTreeNode[] {
+	const result: RpcFlatTreeNode[] = [];
+	const stack: Array<{ node: SessionTreeNode; parentId: string | null }> = roots
+		.map((node) => ({ node, parentId: null }))
+		.reverse();
+	while (stack.length > 0) {
+		const { node, parentId } = stack.pop()!;
+		const { entry, children, label, labelTimestamp } = node;
+		result.push({ entry: slimEntryForTree(entry, maxChars), parentId, label, labelTimestamp });
+		for (let i = children.length - 1; i >= 0; i--) stack.push({ node: children[i], parentId: entry.id });
+	}
+	return result;
 }
 
 function slimTreeNodes(roots: SessionTreeNode[], maxChars: number): SessionTreeNode[] {
 	const cloneNode = (node: SessionTreeNode): SessionTreeNode => ({
-		entry: slimEntryForTree(node.entry, maxChars),
+		entry: slimEntryForTree(node.entry, maxChars) as unknown as SessionEntry,
 		children: [],
 		...(node.label !== undefined ? { label: node.label } : {}),
 		...(node.labelTimestamp !== undefined ? { labelTimestamp: node.labelTimestamp } : {}),
@@ -151,6 +187,7 @@ function slimTreeNodes(roots: SessionTreeNode[], maxChars: number): SessionTreeN
  */
 export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<never> {
 	takeOverStdout();
+	const compactEvents = process.env.PI_RPC_COMPACT_EVENTS === "1";
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
@@ -432,7 +469,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			output(toJsonEvent(event));
+			if (compactEvents && event.type === "turn_end") output({ type: event.type });
+			else if (compactEvents && event.type === "agent_end") output({ type: event.type, willRetry: event.willRetry });
+			else output(toJsonEvent(event));
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}
@@ -790,6 +829,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_entries": {
 				const sessionManager = session.sessionManager;
+				if (command.expectedSessionId && command.expectedSessionId !== sessionManager.getSessionId()) {
+					return error(id, "get_entries", "Session changed");
+				}
+				const leafId = sessionManager.getLeafId();
+				if (command.view === "leaf") return success(id, "get_entries", { entries: [], leafId });
 				let entries = sessionManager.getEntries();
 				if (command.since !== undefined) {
 					const sinceIndex = entries.findIndex((e) => e.id === command.since);
@@ -798,7 +842,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					}
 					entries = entries.slice(sinceIndex + 1);
 				}
-				return success(id, "get_entries", { entries, leafId: sessionManager.getLeafId() });
+				const projected =
+					command.view === "preview"
+						? entries.map((entry) => slimEntryForTree(entry, DEFAULT_TREE_PREVIEW_MAX_CHARS))
+						: command.view === "compaction"
+							? entries.map(compactionHistoryEntry)
+							: entries;
+				return success(id, "get_entries", { entries: projected, leafId });
 			}
 
 			case "get_tree": {
@@ -817,7 +867,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					command.previewMaxChars > 0
 						? Math.floor(command.previewMaxChars)
 						: DEFAULT_TREE_PREVIEW_MAX_CHARS;
-				const tree = command.slim === true ? slimTreeNodes(rawTree, maxChars) : rawTree;
+				const tree =
+					command.flat === true
+						? flatTreeNodes(rawTree, maxChars)
+						: command.slim === true
+							? slimTreeNodes(rawTree, maxChars)
+							: rawTree;
 				return success(id, "get_tree", { tree, leafId: sessionManager.getLeafId() });
 			}
 

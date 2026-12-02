@@ -80,6 +80,7 @@ async function sendRpc(command: Record<string, unknown>): Promise<Record<string,
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+	vi.unstubAllEnvs();
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 	for (const fn of cleanups.splice(0).reverse()) {
@@ -89,8 +90,10 @@ afterEach(async () => {
 
 async function startFixtureRpc(options?: {
 	responseDelayMs?: number;
+	compactEvents?: boolean;
 	onStream?: (modelId: string, reasoning: string | undefined) => void;
 }) {
+	vi.stubEnv("PI_RPC_COMPACT_EVENTS", options?.compactEvents ? "1" : "0");
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const tempDir = join(tmpdir(), `pi-rpc-native-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
@@ -222,6 +225,86 @@ describe("native RPC session and host commands", () => {
 
 		const reloadRes = await sendRpc({ type: "reload" });
 		expect(reloadRes).toMatchObject({ success: true, data: { reloaded: true } });
+	});
+
+	it("serializes a deep session tree flat, in branch order with labels", async () => {
+		const { session } = await startFixtureRpc();
+		const sm = session.sessionManager;
+		const root = sm.appendMessage({ role: "user", content: "root", timestamp: 1 });
+		for (let i = 0; i < 7_000; i++) sm.appendMessage({ role: "user", content: "next", timestamp: i + 2 });
+		const oldLeaf = sm.getLeafId();
+		sm.branch(root);
+		const fork = sm.appendMessage({ role: "user", content: "fork", timestamp: 9_000 });
+		sm.appendLabelChange(fork, "checkpoint");
+		const result = await sendRpc({ type: "get_tree", flat: true, expectedSessionId: sm.getSessionId() });
+		expect(result.success).toBe(true);
+		const data = result.data as { tree: Array<{ entry: { id: string }; parentId: string | null; label?: string }> };
+		expect(data.tree).toHaveLength(7_003);
+		expect(data.tree[0]).toMatchObject({ entry: { id: root }, parentId: null });
+		expect(data.tree[7_000].entry.id).toBe(oldLeaf);
+		expect(data.tree[7_001]).toMatchObject({ entry: { id: fork }, parentId: root, label: "checkpoint" });
+	});
+
+	it("reads only the requested entry view without changing full entry reads", async () => {
+		const { session } = await startFixtureRpc();
+		const sm = session.sessionManager;
+		const image = { type: "image" as const, data: "A".repeat(4_000), mimeType: "image/png" };
+		const u1 = sm.appendMessage({ role: "user", content: [image], timestamp: 1 });
+		const summary = "summary ".repeat(400);
+		const k1 = sm.appendCompaction(summary, u1, 80_000);
+		const a1 = sm.appendMessage(makeAssistant("not part of the compaction view"));
+		const full = await sendRpc({ type: "get_entries" });
+		expect(full).toMatchObject({ data: { entries: [{ message: { content: [image] } }, { id: k1 }, { id: a1 }] } });
+		const preview = await sendRpc({ type: "get_entries", view: "preview" });
+		const previewData = preview.data as { entries: Array<{ message?: { content: unknown[] }; summary?: string }> };
+		expect(previewData.entries[0].message?.content).toEqual([{ type: "image" }]);
+		expect(previewData.entries[1].summary?.length).toBe(1024);
+		const history = await sendRpc({ type: "get_entries", view: "compaction", since: u1 });
+		expect(history.data).toEqual({
+			entries: [
+				expect.objectContaining({ id: k1, parentId: u1, summary, tokensBefore: 80_000 }),
+				expect.objectContaining({
+					id: a1,
+					message: { role: "assistant", stopReason: "stop", usage: { input: 10, cacheRead: 0, cacheWrite: 0 } },
+				}),
+			],
+			leafId: a1,
+		});
+		expect(await sendRpc({ type: "get_entries", view: "leaf" })).toMatchObject({
+			success: true,
+			data: { entries: [], leafId: a1 },
+		});
+		expect(await sendRpc({ type: "get_entries", view: "leaf", expectedSessionId: "stale" })).toMatchObject({
+			success: false,
+			error: "Session changed",
+		});
+	});
+
+	it.each([false, true])("keeps the message stream intact with compact events = %s", async (compactEvents) => {
+		const { session } = await startFixtureRpc({ compactEvents });
+		const text = "long user input ".repeat(4096);
+		const result = await sendRpc({ type: "prompt", message: text });
+		expect(result.success).toBe(true);
+		await session.waitForIdle();
+		const events = parseLines();
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				type: "message_start",
+				message: expect.objectContaining({ role: "user", content: [{ type: "text", text }] }),
+			}),
+		);
+		expect(events).toContainEqual(
+			expect.objectContaining({ type: "message_end", message: expect.objectContaining({ role: "assistant" }) }),
+		);
+		const turn = events.find((event) => event.type === "turn_end");
+		const end = events.find((event) => event.type === "agent_end");
+		if (compactEvents) {
+			expect(turn).toEqual({ type: "turn_end" });
+			expect(end).toEqual({ type: "agent_end", willRetry: false });
+		} else {
+			expect(turn).toMatchObject({ message: { role: "assistant" }, toolResults: [] });
+			expect(end).toMatchObject({ messages: expect.any(Array), willRetry: false });
+		}
 	});
 
 	it("supports scoped models, project trust, and model_select stdout events", async () => {
