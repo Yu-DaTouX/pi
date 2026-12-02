@@ -828,14 +828,12 @@ export function appendFastSummaryInstruction(
 	maxTokens: number,
 ): Record<string, unknown> | null {
 	if (!isRecord(payload)) return null;
-	const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
 
 	if (RESPONSES_APIS.has(api)) {
 		if (!Array.isArray(payload.input)) return null;
 		return {
 			...payload,
 			input: [...payload.input, { role: "user", content: [{ type: "input_text", text }] }],
-			...(hasTools ? { tool_choice: "none" } : {}),
 			...(api === "openai-codex-responses" ? {} : { max_output_tokens: maxTokens }),
 		};
 	}
@@ -863,7 +861,6 @@ export function appendFastSummaryInstruction(
 		return {
 			...payload,
 			messages,
-			...(hasTools ? { tool_choice: { type: "none" } } : {}),
 			max_tokens: maxTokens + budget,
 		};
 	}
@@ -879,7 +876,6 @@ export function appendFastSummaryInstruction(
 		return {
 			...payload,
 			messages: [...payload.messages, { role: "user", content: text }],
-			...(hasTools ? { tool_choice: "none" } : {}),
 			...limit,
 		};
 	}
@@ -894,15 +890,10 @@ export function appendFastSummaryInstruction(
 			contents.push({ role: "user", parts: [{ text }] });
 		}
 		const prevConfig = isRecord(payload.config) ? payload.config : {};
-		const hasGoogleTools = Array.isArray(prevConfig.tools) && prevConfig.tools.length > 0;
 		return {
 			...payload,
 			contents,
-			config: {
-				...prevConfig,
-				maxOutputTokens: maxTokens,
-				...(hasGoogleTools ? { toolConfig: { functionCallingConfig: { mode: "NONE" } } } : {}),
-			},
+			config: { ...prevConfig, maxOutputTokens: maxTokens },
 		};
 	}
 

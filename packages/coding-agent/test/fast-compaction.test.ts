@@ -127,7 +127,7 @@ describe("fast compaction helpers", () => {
 		expect(config.maxOutputTokens).toBe(9_000);
 		expect(config.systemInstruction).toBe("Be helpful");
 		expect(config.tools).toEqual(geminiPayload.config.tools);
-		expect(config.toolConfig).toEqual({ functionCallingConfig: { mode: "NONE" } });
+		expect(config.toolConfig).toBeUndefined();
 
 		const vertexPayload = {
 			model: "gemini-2.5-pro",
@@ -138,6 +138,35 @@ describe("fast compaction helpers", () => {
 		const mergedContents = merged?.contents as Array<{ role: string; parts: Array<{ text: string }> }>;
 		expect(mergedContents).toHaveLength(1);
 		expect(mergedContents[0].parts).toEqual([{ text: "hello" }, { text: "Summarize" }]);
+	});
+
+	it("keeps tool selection unchanged so the cached prefix still matches", () => {
+		const tools = [{ type: "function", function: { name: "read" } }];
+		const completions = appendFastSummaryInstruction(
+			"openai-completions",
+			{ model: "m", messages: [{ role: "user", content: "hi" }], tools, max_tokens: 1000 },
+			"Summarize",
+			9_000,
+		);
+		expect(completions).not.toHaveProperty("tool_choice");
+		expect(completions?.tools).toBe(tools);
+		expect(completions?.max_tokens).toBe(9_000);
+
+		const anthropic = appendFastSummaryInstruction(
+			"anthropic-messages",
+			{ model: "m", messages: [{ role: "user", content: "hi" }], tools, tool_choice: { type: "auto" } },
+			"Summarize",
+			9_000,
+		);
+		expect(anthropic?.tool_choice).toEqual({ type: "auto" });
+
+		const responses = appendFastSummaryInstruction(
+			"openai-responses",
+			{ model: "m", input: [], tools },
+			"Summarize",
+			9_000,
+		);
+		expect(responses).not.toHaveProperty("tool_choice");
 	});
 
 	it("prioritizes modified files over read-only files for re-injection", () => {
