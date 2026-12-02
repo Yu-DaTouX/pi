@@ -959,6 +959,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 								type: "thinking_end",
 								contentIndex: index,
 								content: block.thinking,
+								...(!block.redacted && typeof block.thinkingSignature === "string" && block.thinkingSignature
+									? { thinkingSignature: block.thinkingSignature }
+									: {}),
 								partial: output,
 							});
 						} else if (block.type === "toolCall" && open.arguments !== undefined) {
