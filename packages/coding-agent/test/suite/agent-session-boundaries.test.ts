@@ -2,6 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -17,6 +18,37 @@ describe("AgentSession actionable boundaries", () => {
 
 	afterEach(() => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	it("provides read-only boundary observers the active branch without rebuilding its index", async () => {
+		const observed: string[][] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_before_settle", (event) => {
+						observed.push(event.context.contextEntries.map(({ sourceEntry }) => sourceEntry.id));
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const manager = harness.sessionManager;
+		const root = manager.appendMessage({ role: "user", content: "shared root", timestamp: 1 });
+		const inactive = manager.appendMessage({ role: "user", content: "inactive branch", timestamp: 2 });
+		manager.branch(root);
+		harness.setResponses([fauxAssistantMessage("finished")]);
+
+		const rebuild = vi.spyOn(SessionManager, "inMemory");
+		try {
+			await harness.session.prompt("active branch");
+			expect(rebuild).not.toHaveBeenCalled();
+		} finally {
+			rebuild.mockRestore();
+		}
+		expect(observed).toEqual([manager.buildSessionProjection().entries.map(({ sourceEntry }) => sourceEntry.id)]);
+		expect(observed[0]).toContain(root);
+		expect(observed[0]).not.toContain(inactive);
+		expect(harness.faux.state.callCount).toBe(1);
 	});
 
 	it("commits a retain-none turn_end compaction and explicitly continues once", async () => {
