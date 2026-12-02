@@ -9,6 +9,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	rmdirSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -93,6 +94,20 @@ describe("loadEntriesFromFile", () => {
 		);
 		const entries = loadEntriesFromFile(file);
 		expect(entries).toHaveLength(2);
+	});
+
+	it("reads a multibyte character across blocks and keeps a long record's tail", () => {
+		const file = join(tempDir, "multiblock.jsonl");
+		const header = '{"type":"session","id":"abc"}\r\n';
+		const first = '{"type":"message","id":"1","message":{"role":"user","content":"';
+		const text = `${"x".repeat(1024 * 1024 - Buffer.byteLength(header + first) - 1)}汉${"y".repeat(2 * 1024 * 1024)}`;
+		const end = '{"type":"message","id":"2","message":{"role":"user","content":"尾行"}}';
+		writeFileSync(file, `${header}${first}${text}"}}\r\n${end}`);
+		const entries = loadEntriesFromFile(file);
+		expect(entries).toHaveLength(3);
+		expect(entries[1]).toMatchObject({ id: "1", message: { content: text } });
+		expect(entries[2]).toMatchObject({ id: "2", message: { content: "尾行" } });
+		expect(readFileSync(file, "utf8").endsWith(`${end}\n`)).toBe(true);
 	});
 
 	it("adds a newline after an unterminated valid record", () => {
@@ -575,11 +590,12 @@ describe("SessionManager session file creation", () => {
 		const session = SessionManager.create(tempDir, sessionDir);
 		const modelChangeId = session.appendModelChange("anthropic", "claude-sonnet-4-5");
 
-		chmodSync(sessionDir, 0o555);
+		const file = session.getSessionFile()!;
+		mkdirSync(file);
 		try {
 			expect(() => session.appendMessage(userMsg("first question"))).toThrow();
 		} finally {
-			chmodSync(sessionDir, 0o755);
+			rmdirSync(file);
 		}
 		expect(session.getLeafId()).toBe(modelChangeId);
 		expect(session.getEntries().map((entry) => entry.id)).toEqual([modelChangeId]);

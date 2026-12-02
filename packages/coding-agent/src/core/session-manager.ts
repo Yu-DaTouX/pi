@@ -416,20 +416,22 @@ function buildSessionPath(
 }
 
 function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
-	let thinkingLevel = "off";
+	let thinkingLevel: string | undefined;
 	let model: { provider: string; modelId: string } | null = null;
 
-	for (const entry of path) {
-		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel;
-		} else if (entry.type === "model_change") {
-			model = { provider: entry.provider, modelId: entry.modelId };
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			model = { provider: entry.message.provider, modelId: entry.message.model };
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (thinkingLevel === undefined && entry.type === "thinking_level_change") thinkingLevel = entry.thinkingLevel;
+		if (!model) {
+			if (entry.type === "model_change") model = { provider: entry.provider, modelId: entry.modelId };
+			else if (entry.type === "message" && entry.message.role === "assistant") {
+				model = { provider: entry.message.provider, modelId: entry.message.model };
+			}
 		}
+		if (thinkingLevel !== undefined && model) break;
 	}
 
-	return { thinkingLevel, model };
+	return { thinkingLevel: thinkingLevel ?? "off", model };
 }
 
 /**
@@ -478,33 +480,21 @@ export function buildContextEntries(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionEntry[] {
-	const path = buildSessionPath(entries, leafId, byId);
-	let compaction: CompactionEntry | null = null;
+	return contextEntriesOnPath(buildSessionPath(entries, leafId, byId));
+}
 
-	for (const entry of path) {
-		if (entry.type === "compaction") {
-			compaction = entry;
-		}
-	}
-
-	if (!compaction) {
-		return path;
-	}
-
-	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
-	if (compactionIdx < 0) {
-		return path;
-	}
+function contextEntriesOnPath(path: SessionEntry[]): SessionEntry[] {
+	const compactionIdx = path.findLastIndex((entry) => entry.type === "compaction");
+	if (compactionIdx < 0) return path;
+	const compaction = path[compactionIdx] as CompactionEntry;
 
 	const contextEntries: SessionEntry[] = [compaction];
-	let foundFirstKept = false;
-	for (let i = 0; i < compactionIdx; i++) {
-		const entry = path[i];
-		if (entry.id === compaction.firstKeptEntryId) {
-			foundFirstKept = true;
-		}
-		if (foundFirstKept && !(entry.type === "message" && entry.message.role === "system")) {
-			contextEntries.push(entry);
+	let firstKept = compactionIdx - 1;
+	while (firstKept >= 0 && path[firstKept].id !== compaction.firstKeptEntryId) firstKept--;
+	if (firstKept >= 0) {
+		for (let i = firstKept; i < compactionIdx; i++) {
+			const entry = path[i];
+			if (!(entry.type === "message" && entry.message.role === "system")) contextEntries.push(entry);
 		}
 	}
 	for (let i = compactionIdx + 1; i < path.length; i++) {
@@ -548,28 +538,35 @@ export function buildSessionProjection(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionProjection {
-	const path = buildSessionPath(entries, leafId, byId);
+	return projectSessionPath(buildSessionPath(entries, leafId, byId));
+}
+
+function projectSessionPath(path: SessionEntry[]): SessionProjection {
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
-	const edits = new Map<string, ContextEditEntry>();
+	const contextEntries = contextEntriesOnPath(path);
+	let edits: Map<string, ContextEditEntry> | undefined;
 	for (const entry of contextEntries) {
-		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
+		if (entry.type !== "context_edit") continue;
+		edits ??= new Map();
+		edits.set(entry.targetId, entry);
 	}
-	const projectedEntries = contextEntries.map(
-		(sourceEntry, index): ProjectedSessionEntry => ({
-			sourceEntry,
-			// buildContextEntries() may retain an older compaction entry because its
-			// raw ID lies inside the newest retained range. Only the newest compaction
-			// at index zero contributes a checkpoint and summary.
-			messages:
-				sourceEntry.type === "compaction" && index > 0
-					? []
-					: projectContextEntry(sourceEntry, edits.get(sourceEntry.id)),
-		}),
-	);
+	const projectedEntries: ProjectedSessionEntry[] = [];
+	const messages: AgentMessage[] = [];
+	for (let index = 0; index < contextEntries.length; index++) {
+		const sourceEntry = contextEntries[index];
+		// buildContextEntries() may retain an older compaction entry because its
+		// raw ID lies inside the newest retained range. Only the newest compaction
+		// at index zero contributes a checkpoint and summary.
+		const projected =
+			sourceEntry.type === "compaction" && index > 0
+				? []
+				: projectContextEntry(sourceEntry, edits?.get(sourceEntry.id));
+		projectedEntries.push({ sourceEntry, messages: projected });
+		for (const message of projected) messages.push(message);
+	}
 	return {
 		entries: projectedEntries,
-		messages: projectedEntries.flatMap((entry) => entry.messages),
+		messages,
 		thinkingLevel,
 		model,
 	};
@@ -1522,15 +1519,15 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildContextEntries(): SessionEntry[] {
-		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
+		return contextEntriesOnPath(this.getBranch());
 	}
 
 	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
 	 */
-	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+	buildSessionProjection(path = this.getBranch()): SessionProjection {
+		return projectSessionPath(path);
 	}
 
 	buildSessionContext(): SessionContext {

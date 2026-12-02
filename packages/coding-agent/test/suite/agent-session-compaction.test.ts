@@ -177,6 +177,7 @@ describe("AgentSession compaction characterization", () => {
 			expect(compactionEntry.usage).toEqual(summaryUsage);
 		}
 		const statsAfter = harness.session.getSessionStats();
+		expect(statsAfter.overheadUsage).toEqual({ input: 10, output: 20, cacheRead: 30, cacheWrite: 40 });
 		expect(statsAfter.tokens.input).toBe(statsBefore.tokens.input + summaryUsage.input);
 		expect(statsAfter.tokens.output).toBe(statsBefore.tokens.output + summaryUsage.output);
 		expect(statsAfter.tokens.cacheRead).toBe(statsBefore.tokens.cacheRead + summaryUsage.cacheRead);
@@ -184,6 +185,36 @@ describe("AgentSession compaction characterization", () => {
 		expect(statsAfter.cost).toBe(statsBefore.cost + summaryUsage.cost.total);
 		expect(harness.session.messages[0]?.role).toBe("system");
 		expect(harness.session.messages[1]?.role).toBe("compactionSummary");
+	});
+
+	it("reports the newly written compaction when summaries match", async () => {
+		const summary = "repeated summary";
+		const seen: string[] = [];
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary,
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					}));
+					pi.on("session_compact", (event) => {
+						seen.push(event.compactionEntry.id);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const older = harness.sessionManager.appendCompaction(summary, null, 100);
+		await harness.session.prompt("one");
+		await harness.session.prompt("two");
+		await harness.session.compact();
+		const newer = harness.sessionManager.getLeafId();
+		expect(newer).not.toBe(older);
+		expect(seen).toEqual([newer]);
 	});
 
 	it("checkpoints the replayed system state and folds summarized and retained system patches into it", async () => {

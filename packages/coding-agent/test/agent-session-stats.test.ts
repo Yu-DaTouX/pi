@@ -155,6 +155,7 @@ describe("AgentSession.getSessionStats", () => {
 			const stats = session.getSessionStats();
 			// Totals cover ALL entries, including history compacted away (180k + 195k + 25k).
 			expect(stats.tokens.input).toBe(400_000);
+			expect(stats.overheadUsage).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 			expect(stats.contextUsage).toBeDefined();
 			expect(stats.contextUsage?.tokens).toBe(25_000);
 			expect(stats.contextUsage?.percent).toBe((25_000 / model.contextWindow) * 100);
@@ -231,6 +232,7 @@ describe("AgentSession.getSessionStats", () => {
 			expect(entry).toMatchObject({ type: "usage", kind: "cache_warm", note: "extension override" });
 			const stats = session.getSessionStats();
 			expect(stats.tokens).toEqual({ input: 2, output: 1, cacheRead: 97, cacheWrite: 0, total: 100 });
+			expect(stats.overheadUsage).toEqual({ input: 2, output: 1, cacheRead: 97, cacheWrite: 0 });
 			expect(stats.totalMessages).toBe(0);
 			expect(sessionManager.buildSessionContext().messages).toEqual([]);
 			expect(getUsageCostBreakdown(sessionManager.getEntries())).toEqual([

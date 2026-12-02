@@ -131,7 +131,6 @@ import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.t
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
-	type CompactionEntry,
 	type ContextEditEntry,
 	getLatestCompactionEntry,
 	type SessionEntry,
@@ -405,6 +404,7 @@ export interface SessionStats {
 		total: number;
 	};
 	cost: number;
+	overheadUsage: Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">;
 	contextUsage?: ContextUsage;
 }
 
@@ -897,20 +897,27 @@ export class AgentSession {
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
-	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+	private _exceedsCompactionThreshold(
+		model: Model<any>,
+		projection: SessionProjection,
+		branch?: SessionEntry[],
+	): boolean {
 		if (model.contextWindow <= 0) return false;
+		const settings = this.settingsManager.getCompactionSettings(this.model);
+		if (!settings.enabled) return false;
 		return shouldCompact(
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
+			estimateProjectedContextTokens(projection, branch ?? this.sessionManager.getBranch()).tokens,
 			model.contextWindow,
-			this.settingsManager.getCompactionSettings(this.model),
+			settings,
 		);
 	}
 
 	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
-		const projection = this.sessionManager.buildSessionProjection();
+		const branch = this.sessionManager.getBranch();
+		const projection = this.sessionManager.buildSessionProjection(branch);
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
+		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection, branch)) {
 			return { ...context, messages: projection.messages };
 		}
 		await this._runAutoCompaction("threshold", false);
@@ -1068,12 +1075,13 @@ export class AgentSession {
 	// Event Subscription
 	// =========================================================================
 
-	private _refreshFinalizedContext(): void {
+	private _refreshFinalizedContext(): AgentMessage[] {
 		const projection = this.sessionManager.buildSessionProjection();
 		for (const entry of projection.entries) {
 			for (const message of entry.messages) this._entryIdsByMessage.set(message, entry.sourceEntry.id);
 		}
 		this.agent.state.messages = projection.messages;
+		return projection.messages;
 	}
 
 	private _applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
@@ -1096,9 +1104,10 @@ export class AgentSession {
 					entryId = manager.appendContextEdit(draft.targetId, draft.replacement);
 					break;
 				case "compaction": {
+					const branch = manager.getBranch();
 					const tokensBefore = estimateProjectedContextTokens(
-						manager.buildSessionProjection(),
-						manager.getBranch(),
+						manager.buildSessionProjection(branch),
+						branch,
 					).tokens;
 					entryId = manager.appendCompaction(
 						draft.summary,
@@ -1593,6 +1602,7 @@ export class AgentSession {
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
 		this._disconnectFromAgent();
+		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
 			this._cacheWarmer.onWarmed = undefined;
@@ -3335,18 +3345,19 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			const entryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			this._finalizeBuiltInCompactionState(fromExtension);
-			const newEntries = this.sessionManager.getEntries();
-			this._refreshFinalizedContext();
-			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
+			const estimatedTokensAfter = estimateMessagesTokens(this._refreshFinalizedContext());
+			const savedCompactionEntry = this.sessionManager.getEntry(entryId);
 
-			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
-
-			if (this._extensionRunner && savedCompactionEntry) {
+			if (savedCompactionEntry?.type === "compaction") {
 				await this._extensionRunner.emit({
 					type: "session_compact",
 					compactionEntry: savedCompactionEntry,
@@ -3455,7 +3466,8 @@ export class AgentSession {
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
 		// from retriggering compaction on the first prompt after compaction.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const branch = this.sessionManager.getBranch();
+		const compactionEntry = getLatestCompactionEntry(branch);
 		const assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
 		if (assistantIsFromBeforeCompaction) {
@@ -3465,7 +3477,7 @@ export class AgentSession {
 		// Automatic cases 1 and 2: context overflow.
 		// A length stop is recoverable when output ended below the model's original desired limit,
 		// independent of the configured context size or any context-clamped provider request limit.
-		const currentProjection = this.sessionManager.buildSessionProjection();
+		const currentProjection = this.sessionManager.buildSessionProjection(branch);
 		const assistantEntryId = this._findPersistedMessageEntryId(assistantMessage);
 		const assistantIsProjected =
 			assistantEntryId === undefined ||
@@ -3474,19 +3486,21 @@ export class AgentSession {
 					entry.sourceEntry.id === assistantEntryId &&
 					entry.messages.some((message) => message.role === "assistant"),
 			);
-		const branch = this.sessionManager.getBranch();
-		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
-		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
-		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
-		const latestAssistantEdit = entriesAfterAssistant
-			.filter(
-				(entry): entry is ContextEditEntry => entry.type === "context_edit" && entry.targetId === assistantEntryId,
-			)
-			.at(-1);
+		const assistantIndex = assistantEntryId ? branch.findLastIndex((entry) => entry.id === assistantEntryId) : -1;
+		let hasPostAssistantContextEdit = false;
+		let hasPostAssistantCompaction = false;
+		let latestAssistantEdit: ContextEditEntry | undefined;
+		if (assistantIndex >= 0) {
+			for (let i = branch.length - 1; i > assistantIndex; i--) {
+				const entry = branch[i];
+				if (entry.type === "compaction") hasPostAssistantCompaction = true;
+				if (entry.type !== "context_edit") continue;
+				hasPostAssistantContextEdit = true;
+				if (!latestAssistantEdit && entry.targetId === assistantEntryId) latestAssistantEdit = entry;
+			}
+		}
 		const assistantRetainedForExplicitRecovery =
-			assistantEntryId === undefined ||
-			(!entriesAfterAssistant.some((entry) => entry.type === "compaction") &&
-				latestAssistantEdit?.replacement !== null);
+			!hasPostAssistantCompaction && latestAssistantEdit?.replacement !== null;
 		const assistantUsageMatchesProjection = assistantIsProjected && !hasPostAssistantContextEdit;
 		const explicitOverflow = assistantMessage.stopReason === "error" && isContextOverflow(assistantMessage);
 		const contextOverflow =
@@ -3663,18 +3677,19 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			const entryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			this._finalizeBuiltInCompactionState(fromExtension);
-			const newEntries = this.sessionManager.getEntries();
-			this._refreshFinalizedContext();
-			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
+			const estimatedTokensAfter = estimateMessagesTokens(this._refreshFinalizedContext());
+			const savedCompactionEntry = this.sessionManager.getEntry(entryId);
 
-			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
-
-			if (this._extensionRunner && savedCompactionEntry) {
+			if (savedCompactionEntry?.type === "compaction") {
 				await this._extensionRunner.emit({
 					type: "session_compact",
 					compactionEntry: savedCompactionEntry,
@@ -3748,6 +3763,9 @@ export class AgentSession {
 	/** Apply in-memory runtime compaction overrides without mutating global or project settings files. */
 	setRuntimeCompactionConfig(patch: RuntimeCompactionOverrides | null): void {
 		this.settingsManager.setRuntimeCompactionOverrides(patch);
+		if (this._lastProviderRequestRef && this.settingsManager.getCompactionStrategy() !== "fast") {
+			this._lastProviderRequestRef.current = undefined;
+		}
 	}
 
 	/** Apply in-memory runtime provider protocol overrides (diagnostics, fastMode, thinkingDisplay, nativeWebSearch, parallelToolCalls, cacheRetentionPolicy). */
@@ -4183,6 +4201,7 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
+		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
@@ -4642,6 +4661,9 @@ export class AgentSession {
 			}
 
 			// Update finalized context from the canonical session projection.
+			if (this._lastProviderRequestRef && this.sessionManager.getLeafId() !== oldLeafId) {
+				this._lastProviderRequestRef.current = undefined;
+			}
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
 
@@ -4699,12 +4721,18 @@ export class AgentSession {
 		let totalMessages = 0;
 		let toolCalls = 0;
 		const usageTotals = createUsageTotals();
+		const overheadUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 		for (const entry of this.sessionManager.getEntries()) {
-			if (entry.type === "usage") {
+			if (
+				(entry.type === "usage" || entry.type === "branch_summary" || entry.type === "compaction") &&
+				entry.usage
+			) {
 				addUsageToTotals(usageTotals, entry.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-				addUsageToTotals(usageTotals, entry.usage);
+				for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+					const value = entry.usage[key];
+					if (Number.isFinite(value) && value > 0) overheadUsage[key] += value;
+				}
 			}
 			if (entry.type !== "message") continue;
 			totalMessages++;
@@ -4720,7 +4748,7 @@ export class AgentSession {
 				assistantMessages++;
 				const assistantMsg = message as AssistantMessage;
 				if (Array.isArray(assistantMsg.content)) {
-					toolCalls += assistantMsg.content.filter((c) => c.type === "toolCall").length;
+					for (const block of assistantMsg.content) if (block.type === "toolCall") toolCalls++;
 				}
 				addUsageToTotals(usageTotals, assistantMsg.usage);
 			}
@@ -4742,6 +4770,7 @@ export class AgentSession {
 				total: usageTotals.input + usageTotals.output + usageTotals.cacheRead + usageTotals.cacheWrite,
 			},
 			cost: usageTotals.cost,
+			overheadUsage,
 			contextUsage: this.getContextUsage(),
 		};
 	}
@@ -4756,28 +4785,28 @@ export class AgentSession {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const projection = this.sessionManager.buildSessionProjection();
 		const branch = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branch);
+		const projection = this.sessionManager.buildSessionProjection(branch);
+		const compactionIndex = branch.findLastIndex((entry) => entry.type === "compaction");
 
-		if (latestCompaction) {
-			const projectedAssistants = new Set(
-				projection.entries.flatMap((entry) =>
-					entry.messages.some(
+		if (compactionIndex >= 0) {
+			const postCompactionCount = branch.length - compactionIndex - 1;
+			const firstPostCompaction = projection.entries.length - postCompactionCount;
+			let hasPostCompactionUsage = false;
+			for (let i = projection.entries.length - 1; i >= firstPostCompaction; i--) {
+				if (
+					projection.entries[i].messages.some(
 						(message) =>
 							message.role === "assistant" &&
 							message.stopReason !== "aborted" &&
 							message.stopReason !== "error" &&
 							calculateContextTokens(message.usage) > 0,
 					)
-						? [entry.sourceEntry.id]
-						: [],
-				),
-			);
-			const compactionIndex = branch.findIndex((entry) => entry.id === latestCompaction.id);
-			const hasPostCompactionUsage = branch
-				.slice(compactionIndex + 1)
-				.some((entry) => projectedAssistants.has(entry.id));
+				) {
+					hasPostCompactionUsage = true;
+					break;
+				}
+			}
 			if (!hasPostCompactionUsage) return { tokens: null, contextWindow, percent: null };
 		}
 

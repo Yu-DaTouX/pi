@@ -8,12 +8,7 @@ import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
-import {
-	type CapturedMessageMark,
-	type CapturedProviderRequest,
-	captureMessageMark,
-	estimateFixedPayloadTokens,
-} from "./compaction/index.ts";
+import { type CapturedMessageMark, type CapturedProviderRequest, captureMessageMark } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
@@ -407,14 +402,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const finalPayload = runner?.hasHandlers("before_provider_request")
 			? await runner.emitBeforeProviderRequest(protocolPayload)
 			: protocolPayload;
-		if (pendingRequestMark && finalPayload && typeof finalPayload === "object") {
+		if (
+			pendingRequestMark &&
+			settingsManager.getCompactionStrategy() === "fast" &&
+			finalPayload &&
+			typeof finalPayload === "object"
+		) {
 			lastProviderRequestRef.current = {
 				payload: finalPayload,
 				provider: requestModel.provider,
 				modelId: requestModel.id,
 				api: requestModel.api,
 				mark: pendingRequestMark,
-				fixedTokens: estimateFixedPayloadTokens(finalPayload),
 			};
 		} else {
 			lastProviderRequestRef.current = undefined;
@@ -480,7 +479,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const runner = extensionRunnerRef.current;
 			const afterExtensions = runner ? await runner.emitContext(messages) : messages;
 			const transformed = providerProtocol.transformContext(afterExtensions);
-			pendingRequestMark = captureMessageMark(transformed.at(-1));
+			pendingRequestMark =
+				settingsManager.getCompactionStrategy() === "fast" ? captureMessageMark(transformed.at(-1)) : undefined;
 			return transformed;
 		},
 		steeringMode: settingsManager.getSteeringMode(),

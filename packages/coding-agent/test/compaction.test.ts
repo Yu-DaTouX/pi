@@ -10,6 +10,8 @@ import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateContextTokens,
+	estimateProjectedContextTokens,
+	estimateTokens,
 	findCutPoint,
 	getLastAssistantUsage,
 	prepareCompaction,
@@ -17,6 +19,7 @@ import {
 } from "../src/core/compaction/index.ts";
 import {
 	buildSessionContext,
+	buildSessionProjection,
 	type CompactionEntry,
 	type CustomMessageEntry,
 	type ModelChangeEntry,
@@ -285,6 +288,58 @@ describe("estimateContextTokens", () => {
 
 		expect(estimateContextTokens([...anchor, bash(true)]).trailingTokens).toBe(0);
 		expect(estimateContextTokens([...anchor, bash(false)]).trailingTokens).toBe(202);
+	});
+});
+
+describe("estimateProjectedContextTokens", () => {
+	it("reuses trustworthy usage and excludes superseded system prompts when usage is absent or stale", () => {
+		const oldSystem: AgentMessage = {
+			role: "system",
+			content: "",
+			sections: { rules: "old prompt ".repeat(300) },
+			timestamp: 1,
+		};
+		const currentSystem: AgentMessage = {
+			role: "system",
+			content: "",
+			sections: { rules: "current prompt" },
+			timestamp: 2,
+		};
+		const user = createUserMessage("hello");
+		const assistant = createAssistantMessage("reply", createMockUsage(100, 50));
+		const entries = [oldSystem, currentSystem, user].map(createMessageEntry);
+		const initial = estimateProjectedContextTokens(buildSessionProjection(entries), entries);
+		expect(initial).toEqual({
+			tokens: estimateTokens(currentSystem) + estimateTokens(user),
+			usageTokens: 0,
+			trailingTokens: estimateTokens(currentSystem) + estimateTokens(user),
+			lastUsageIndex: null,
+		});
+
+		const answer = createMessageEntry(assistant);
+		const continuation = createMessageEntry(createUserMessage("continue"));
+		const answered = [...entries, answer, continuation];
+		const projection = buildSessionProjection(answered);
+		expect(estimateProjectedContextTokens(projection, answered)).toEqual(estimateContextTokens(projection.messages));
+
+		const edited: SessionEntry[] = [
+			...answered,
+			{
+				type: "context_edit",
+				id: "edit",
+				parentId: continuation.id,
+				timestamp: new Date().toISOString(),
+				targetId: entries[2].id,
+				replacement: { content: "edited" },
+			},
+		];
+		const estimated = estimateProjectedContextTokens(buildSessionProjection(edited), edited);
+		const tokens =
+			estimateTokens(currentSystem) +
+			estimateTokens(createUserMessage("edited")) +
+			estimateTokens(assistant) +
+			estimateTokens(continuation.message);
+		expect(estimated).toEqual({ tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null });
 	});
 });
 

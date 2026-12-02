@@ -1213,7 +1213,7 @@ export async function fastCompact(opts: FastCompactionOptions): Promise<Compacti
 		window: windowSize,
 		summaryTokens,
 		keptTokens,
-		fixedTokens: lastRequest?.fixedTokens ?? DEFAULT_PROMPT_FIXED_TOKENS,
+		fixedTokens: lastRequest?.fixedTokens ?? estimateFixedPayloadTokens(lastRequest?.payload),
 	});
 	const files = computeFileLists(preparation.fileOps);
 

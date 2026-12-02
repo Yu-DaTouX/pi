@@ -188,7 +188,12 @@ export interface ContextUsageEstimate {
 	lastUsageIndex: number | null;
 }
 
-function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; index: number } | undefined {
+interface AssistantUsagePoint {
+	usage: Usage;
+	index: number;
+}
+
+function getLastAssistantUsageInfo(messages: AgentMessage[]): AssistantUsagePoint | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const usage = getAssistantUsage(messages[i]);
 		if (usage) return { usage, index: i };
@@ -196,26 +201,7 @@ function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; in
 	return undefined;
 }
 
-/**
- * Estimate context tokens from messages, using the last assistant usage when available.
- * If there are messages after the last usage, estimate their tokens with estimateTokens.
- */
-export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
-	const usageInfo = getLastAssistantUsageInfo(messages);
-
-	if (!usageInfo) {
-		let estimated = 0;
-		for (const message of messages) {
-			estimated += estimateTokens(message);
-		}
-		return {
-			tokens: estimated,
-			usageTokens: 0,
-			trailingTokens: estimated,
-			lastUsageIndex: null,
-		};
-	}
-
+function estimateFromUsage(messages: AgentMessage[], usageInfo: AssistantUsagePoint): ContextUsageEstimate {
 	const usageTokens = calculateContextTokens(usageInfo.usage);
 	let trailingTokens = 0;
 	for (let i = usageInfo.index + 1; i < messages.length; i++) {
@@ -230,34 +216,40 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 	};
 }
 
+/**
+ * Estimate context tokens from messages, using the last assistant usage when available.
+ * If there are messages after the last usage, estimate their tokens with estimateTokens.
+ */
+export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+	const usageInfo = getLastAssistantUsageInfo(messages);
+	if (usageInfo) return estimateFromUsage(messages, usageInfo);
+	let tokens = 0;
+	for (const message of messages) tokens += estimateTokens(message);
+	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+}
+
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
 	branchEntries: SessionEntry[],
 ): ContextUsageEstimate {
-	const estimate = estimateContextTokens(projection.messages);
-	if (estimate.lastUsageIndex !== null) {
-		let projectedMessageIndex = 0;
+	const usageInfo = getLastAssistantUsageInfo(projection.messages);
+	if (usageInfo) {
+		let projectedMessageIndex = projection.messages.length;
 		let usageEntryId: string | undefined;
-		for (const entry of projection.entries) {
-			const nextMessageIndex = projectedMessageIndex + entry.messages.length;
-			if (estimate.lastUsageIndex < nextMessageIndex) {
+		for (let i = projection.entries.length - 1; i >= 0; i--) {
+			const entry = projection.entries[i];
+			projectedMessageIndex -= entry.messages.length;
+			if (usageInfo.index >= projectedMessageIndex) {
 				usageEntryId = entry.sourceEntry.id;
 				break;
 			}
-			projectedMessageIndex = nextMessageIndex;
 		}
-
-		const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
-		let latestInvalidatingEntryIndex = -1;
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
 			const entry = branchEntries[i];
-			if (entry.type === "context_edit" || entry.type === "compaction") {
-				latestInvalidatingEntryIndex = i;
-				break;
-			}
+			if (entry.type === "context_edit" || entry.type === "compaction") break;
+			if (entry.id === usageEntryId) return estimateFromUsage(projection.messages, usageInfo);
 		}
-		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
 	}
 
 	const currentSystem = getCurrentSystemMessage(projection.messages);

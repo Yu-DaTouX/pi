@@ -1000,6 +1000,10 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
+	getCompactionStrategy(): CompactionStrategy | undefined {
+		return this.runtimeCompactionOverrides.strategy ?? this.settings.compaction?.strategy;
+	}
+
 	/** Resolve each compaction setting through runtime override, model override, ordinary setting, then built-in default. */
 	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
 		enabled: boolean;
@@ -1029,7 +1033,7 @@ export class SettingsManager {
 						compaction.windowRatio <= 1
 					? compaction.windowRatio
 					: undefined;
-		const strategy = this.runtimeCompactionOverrides.strategy ?? compaction?.strategy;
+		const strategy = this.getCompactionStrategy();
 		const reinjectFiles = this.runtimeCompactionOverrides.reinjectFiles ?? compaction?.reinjectFiles;
 		const historySnapshot = this.runtimeCompactionOverrides.historySnapshot ?? compaction?.historySnapshot;
 		return {
