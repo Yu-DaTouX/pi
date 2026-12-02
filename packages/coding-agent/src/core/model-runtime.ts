@@ -11,6 +11,7 @@ import {
 	type AuthOperationOptions,
 	type AuthResult,
 	type AuthType,
+	type CacheRetention,
 	type ClassifierApi,
 	type ClassifierContext,
 	type ClassifierModel,
@@ -196,6 +197,9 @@ export class ModelRuntime implements Models {
 	private readonly providerAvailabilitySeq = new Map<string, number>();
 	private availabilityError: string | undefined;
 	private readonly credentialOperations = new Map<string, Promise<unknown>>();
+	private defaultCacheRetentionResolver:
+		| ((model: Model<Api>, explicit?: CacheRetention) => CacheRetention | undefined)
+		| undefined;
 
 	private constructor(
 		credentials: RuntimeCredentials,
@@ -717,6 +721,22 @@ export class ModelRuntime implements Models {
 		};
 	}
 
+	setDefaultCacheRetentionResolver(
+		resolver: ((model: Model<Api>, explicit?: CacheRetention) => CacheRetention | undefined) | undefined,
+	): void {
+		this.defaultCacheRetentionResolver = resolver;
+	}
+
+	private applyDefaultCacheRetention<TOptions extends { cacheRetention?: CacheRetention }>(
+		model: Model<Api>,
+		options: TOptions | undefined,
+	): TOptions | undefined {
+		if (options?.cacheRetention !== undefined) return options;
+		const resolved = this.defaultCacheRetentionResolver?.(model, options?.cacheRetention);
+		if (!resolved) return options;
+		return { ...(options ?? ({} as TOptions)), cacheRetention: resolved };
+	}
+
 	stream<TApi extends Api>(
 		model: Model<TApi>,
 		context: Context,
@@ -729,7 +749,7 @@ export class ModelRuntime implements Models {
 				assertChatModel(model);
 				const prepared = await this.prepareRequest(
 					model,
-					options as (StreamOptions & ModelsRequestTransforms) | undefined,
+					this.applyDefaultCacheRetention(model, options) as (StreamOptions & ModelsRequestTransforms) | undefined,
 				);
 				return prepared.provider.stream(prepared.model, transcript, prepared.options as ApiStreamOptions<TApi>);
 			},
@@ -777,7 +797,7 @@ export class ModelRuntime implements Models {
 			model,
 			async () => {
 				assertChatModel(model);
-				const prepared = await this.prepareRequest(model, options);
+				const prepared = await this.prepareRequest(model, this.applyDefaultCacheRetention(model, options));
 				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
 			},
 			undefined,
