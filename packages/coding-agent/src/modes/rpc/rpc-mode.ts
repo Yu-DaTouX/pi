@@ -35,8 +35,8 @@ import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts"
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
-import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+import { createRpcEventProjector } from "./rpc-event.ts";
 import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
@@ -468,10 +468,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
+		const projectEvent = createRpcEventProjector(compactEvents, process.env.PI_RPC_TOOL_RESULT_REFS === "1");
 		unsubscribe = session.subscribe((event) => {
-			if (compactEvents && event.type === "turn_end") output({ type: event.type });
-			else if (compactEvents && event.type === "agent_end") output({ type: event.type, willRetry: event.willRetry });
-			else output(toJsonEvent(event));
+			output(projectEvent(event));
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}
