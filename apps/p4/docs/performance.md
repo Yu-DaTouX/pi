@@ -138,24 +138,24 @@ the harness, the coding tools and a subagent tool: never compare the two.
   nobody applies on pays nothing; the records live until the server restarts (nothing reloads a base in place) and keep
   nothing per apply: the soak's heap grows by about 1 MiB over the first 600 applies, as V8 compiles and keeps the code
   the applies run (bytecode never flushed there), then stays flat (0.06 KiB per apply from 800 to 1,000).
-- **p3's server holds every pi-ai provider** (measured on p3; the providers plugin's `builtinProviders`, to offer every
-  sign-in). p4's `/v1/server` does not import them: [ERNDL-1260 p4: providers reimplemented (the login family,
-  SessionModels, the model picker)](https://linear.app/earendil/issue/ERNDL-1260) decides how p4 offers the choices,
-  with this measurement as its starting point.
-  - **Measured at the push of the login kind** (`c417ecec7` against `17580b384`, releases, `bench/skeleton.ts
-    --release`, slayer, Node 26.11.1, 2026-11-26, alternating runs, a busy machine): the settled server went from 72.5
-    to 78.1 MiB USS (medians of 3 and 4 runs), and an idle worker from 18.4 to 18.8 MiB (nothing of a provider loads
-    before a login's first request). The launch showed no change beyond the noise.
-  - **The first figures** (66 MiB without the plugin, 84 and 86 MiB in two runs with it) were measured on an older
-    base.
-  - **Where the cost sits:** p3's `/v1/server` itself imports pi-ai's `providers/all` (`export { builtinProviders }`).
-    So the base server bundle holds every provider whether the providers plugin is installed or not: removing
-    `plugins/providers` from a release install left the server at 80.8 and 87.3 MiB.
-  - **The improvement p4 starts from** (its `/v1/server` already holds no provider): offer the choices from a list of
-    names, and load a provider only when a person signs in to it or a login of it authorizes.
-- **Many workers at once** (p3; p4's sessions item brings the waker): the waker starts the worker of every `working`
-  session together after a restart, and nothing caps live workers. On Android that meets the 32-child-process limit
-  unless it is lifted (`testing.md`, Android).
+- **The server holds only the providers in use** ([ERNDL-1260 p4: providers reimplemented (the login family,
+  SessionModels, the model picker)](https://linear.app/earendil/issue/ERNDL-1260)). p3's `/v1/server` re-exported
+  pi-ai's `providers/all` (`builtinProviders`) and its providers plugin made every provider at load, so its base server
+  bundle held all of them whether the plugin was installed or not (measured on p3 at the push of its login kind,
+  `c417ecec7` against `17580b384`, releases, `bench/skeleton.ts --release`, 2026-11-26: the settled server from 72.5 to
+  78.1 MiB USS; without the plugin still 80.8 and 87.3 MiB, the base bundle holding them). p4 declares the built-in
+  kinds and lists their sign-in methods from a constant list (`plugins/providers/kinds.ts`: ids, names and method
+  labels, pinned to pi-ai by a test), and loads a provider at its first use (a sign-in, a request's auth, an account's
+  models) through `loadProvider` (`/v1/server`, as a worker loads one), once per load of the plugin. Measured when it
+  was built (this checkout's source, three launches each, the settled server after a full collection, slayer, Node
+  26.11.1, 2026-12-02, through `heavy.sh test`, so a figure): 75.5, 76.1 and 75.6 MiB USS with every provider loaded at
+  the facet's start, 71.2, 73.6 and 71.0 MiB with none; V8's heap 40.5 to 40.6 MiB against 37.7 to 38.3.
+  `bench/providers.ts` records a worker's heap with one provider's request code against all of them, and what the
+  model lists cost per session.
+- **Many workers at once** (p3; p4's sessions item brings the start pass): the start pass starts the worker of every
+  working or sleeping session after a restart, a sleeping session keeps its worker up until its sleep is due, and
+  nothing caps live workers. On Android that meets the 32-child-process limit unless it is lifted (`testing.md`,
+  Android).
 - **Telemetry:** a healthy turn should store no spans; at most 1 KB of metrics per process per 10 s; the store
   bounded by size (slice 28's targets, `apps/p3/docs/slices/28-telemetry.md`).
 - **The access index (p3's things plugin, measured on p3; p4's things layer measures its own):** its first question
@@ -274,7 +274,8 @@ the harness, the coding tools and a subagent tool: never compare the two.
   rebuilt once), the other member's 100 never are; without the cache their admissions each build a new decision, which
   Chord reads as equal (one comparison each, no rebuild), where the cache handed back the same object. About 36 µs per
   holder on a rare event (a member's plugin uninstalled); no hand-made cache for it.
-- **The workspace family on p4** (dated: replaced by workspace kinds in ERNDL-1346)
+- **The workspace family on p4** (dated: replaced by workspace kinds in ERNDL-1346; its archiving is the earlier mark,
+  replaced by the archive below)
   (ERNDL-1246: makes, the make's two jobs, moving, archiving, `info.app`; the same bench
   in the result format, its p4 side on the item's head, one `heavy.sh bench` run, peak load 3.9, medians of 20 runs, n
   as printed): a new session (a test member with `agent: true` whose `made` makes one thing at S2) reaches its commit in
@@ -289,8 +290,27 @@ the harness, the coding tools and a subagent tool: never compare the two.
   14.6 ms, a removal's first commit 0.90 ms, a source's cleanup 1.75 ms; a family member uninstalled with 100 holders of
   its thing 10.0 ms to its last holder (8.06 in T1's polish run above: the index now also builds the make catalog again
   and asks the views where it differs).
-- **The address** (`bench/route.ts`, ERNDL-1254): a navigation as the page makes it, the address parsed into a route
-  and its target's address formatted back, over target §21's table of addresses, in navigations per second and heap
+- **The archive** (`bench/archive.ts`, ERNDL-1379; one `heavy.sh bench` run on e2a339b1d, peak load 8.0): the largest
+  project of the proof, 10,188 sessions, each made by a person (put in, the maker's ticks), its agent put in and a board
+  linked: 10,193 lines, 10,189 things and links, 20,380 member rows, 132,457 tick rows (about 183,000 rows). Archiving
+  or restoring it (medians of 10): 3,324 ms to the write's answer (2,924 to 3,472; 3,449 on b5f4a6331), of which the
+  World's part of the commit is 7.92 ms; a session's report queued behind it waits as long (3,325 ms): the store's queue
+  is held for the one commit. The commit's time is SQLite's and the cache step's per row: the tick rows' update (each
+  moves in two indexes holding `archivedAt`) and their read-back are most of it. Accepted as it is (archiving a whole
+  project this large is rare); bringing it down is ERNDL-1407 (after ERNDL-1403 and ERNDL-1406, which change the paged
+  reads it makes). The archived fold of the project with every session archived (10,188 archived children), as a member
+  present there: its opening (to its first page) 94.9 ms (75.9 on b5f4a6331), a session archived until the open fold
+  shows it 78.9 ms (each a read of the three statements and the judging), and the heap the open fold holds 1.5 MiB after
+  full collections (about 150 bytes per archived child: its row in the fold's source; nothing while closed).
+- **The machines** (`bench/environments.ts`, ERNDL-1261): in a team where the person gets answers for 200 things beside
+  4 machines, `Machines { workspace }`'s first value, the Agents' Work withheld on a machine until an open picker shows
+  it (the picker is one derive over the World's answers: no query runs, counted), the heap one open picker holds (per
+  picker, 100 open), and the machine part's `env` per call on a worker beside a direct `new NodeExecutionEnv`. Targets:
+  a tick change in well under a millisecond; an open picker under 2 KiB beyond Chord's own; `env` within a microsecond
+  of the direct call. No numbers yet: the daily run on main records them.
+- **The address** (`bench/route.ts`, ERNDL-1254, its addresses the full paths of ERNDL-1409): a navigation as the page
+  makes it, the address parsed into a route and its target's address formatted back, over target §21's table of
+  addresses, in navigations per second and heap
   bytes allocated per navigation; `--app p3` runs p3's own `routeOf` and `targetPath` (copied into
   `bench/support/route-p3-side.ts`, as p3 keeps `routeOf` to its module) under the same names. The budget: no slower than
   p3 (`bench:compare -- --against p3 route`). No numbers yet: the daily run on main records them.
@@ -532,4 +552,4 @@ heavy.sh bench -- timeout 7200 npm run bench:compare -- --against p3 runner appl
 | a build credited to the wrong phase (the worker plugins' build is in whichever of the first worker and the first apply comes first) | an 8 ms "no-change apply" that was the build; a first worker that built nothing | time the phases in the order a Pi meets them, the first of each apart, and count the builds when unsure |
 | an ordered `inArray`, a count behind a hot column, one index for two lists | every row read, every page sorted | see `chord-practices.md`, Rules |
 | measuring heap with the in-memory telemetry recorder | it keeps every span and measurement by design, so retained heap grows with every operation: a false leak ([ERNDL-1289 Each re-admission of a hold retains ~3.7 KiB per holder (leak on regrant and rename)](https://linear.app/earendil/issue/ERNDL-1289)) | settled heap only with no-op telemetry, and `--no-flush-bytecode` when reading small per-holder growth |
-| every pi-ai provider loaded in a worker (`builtinProviders`, its generated catalog 7.4 MiB of it) | 12 to 14 MiB per worker, against 1.6 to 2 MiB for one provider (slayer, Node 26, pi-ai's dist, settled USS, 2026-11-26) | a worker loads only the providers of its logins, on the first request (p3's `loadProvider` of its `/v1/worker`; p4's providers item brings its own); their models come from the login's `catalog` |
+| every pi-ai provider loaded in a worker or the server (`builtinProviders`, its generated catalog 7.4 MiB of it) | 12 to 14 MiB per worker, against 1.6 to 2 MiB for one provider (slayer, Node 26, pi-ai's dist, settled USS, 2026-11-26) | a process loads only the providers of its model providers, at their first use (`loadProvider`, `/v1/worker` and `/v1/server`); a worker holds only the models in use, each fetched as its definition (`SessionModels.definition`) |

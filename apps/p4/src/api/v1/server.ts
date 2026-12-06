@@ -1,9 +1,11 @@
 // p4's API v1 for server facets (`@earendil-works/p4/v1/server`): Chord's HTTP surface, the registries the base
 // serves, what a runner needs (the worker's control messages, Chord's process locks), the contract the route to session
-// workers holds (`SessionAgent`), the token helpers sign-ins use, and `/v1`'s `checkValue` again (a plugin's own trust
-// boundary).
-// The built-in plugins' server contracts (target-api.md §2): the things layer's (`thingServer`, `Things`, `People`,
-// `OneThing`, `makeThing`, `callerOf`, `givesTo`, `abortWhenLost`, the owner check `OwnerAccess` and `admitOwner`);
+// workers holds (`SessionAgent`), the token helpers sign-ins use, and `/v1`'s `checkValue` again and `isJsonValue`
+// (a plugin's own trust boundary).
+// The built-in plugins' server contracts (target-api.md §2): the things layer's (`thingServer`, `workspaceServer` and
+// their hooks' types, the things a workspace kind is made with and its requirements among them, `Things`, `People`,
+// `OneThing`, `makeThing`, `callerOf`, `callerOfPrincipal`, `givesTo`, `abortWhenLost`, the owner check `OwnerAccess`
+// and `admitOwner`) and the environments plugin's machine rule (`machineTick`, `machineAvailable`, `checkMachine`);
 // later items add theirs.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -34,6 +36,8 @@ import type { P4Principal } from "../../app.ts";
 import type { Session } from "./index.ts";
 
 export * from "@earendil-works/chord/http";
+// Whether a value is strict JSON (finite numbers, plain objects and arrays, no cycles): stored by a JSON column as is.
+export { isJsonValue } from "@earendil-works/chord/json";
 export type { PluginScript, RolloutHost, RolloutResult, RolloutStep } from "@earendil-works/chord/plugins";
 // Chord's sync layer, for the backup plugin's server facet: targets and the relay.
 export {
@@ -50,6 +54,18 @@ export {
 	/** Takes the lock of a name (a session's), owned by the kernel for the holder's life; waits while another holds it. */
 	processLock,
 } from "@earendil-works/chord/workers/child";
+// pi-ai's models and its built-in providers, for the providers plugin's server facet: a model provider's request auth
+// (`createModels` over its own credential, `ModelsError` naming a failure by its code) and the providers its built-in
+// kinds sign in with, each loaded at its first use (`loadProvider`: the server holds only the providers in use).
+export { createModels, ModelsError } from "@earendil-works/pi-ai";
+export {
+	checkMachine,
+	type MachineAnswer,
+	machineAvailable,
+	machineTick,
+} from "../../../plugins/environments/contract.server.ts";
+// The providers plugin's model definitions by kind: where a model provider kind defines its models (target §7).
+export { type ModelDefinitionSource, ModelDefinitions } from "../../../plugins/providers/contract.server.ts";
 export {
 	SignInFlow,
 	type SignInProvider,
@@ -57,7 +73,7 @@ export {
 	type SignInRoute,
 	SignIns,
 } from "../../../plugins/sign-in/contract.server.ts";
-export { callerOf } from "../../../plugins/things/callers.ts";
+export { callerOf, callerOfPrincipal } from "../../../plugins/things/callers.ts";
 export {
 	abortWhenLost,
 	givesTo,
@@ -66,7 +82,19 @@ export {
 	People,
 	Things,
 } from "../../../plugins/things/contract.server.ts";
+export { AGENTS } from "../../../plugins/things/contract.ts";
+export type {
+	ServerHooks,
+	WorkspaceHooks,
+	WorkspaceMade,
+	WorkspaceMaking,
+	WorkspaceMakingAnswer,
+	WorkspaceThing,
+} from "../../../plugins/things/hooks.ts";
+export { serveMarks } from "../../../plugins/things/my-marks.ts";
 export { admitOwner } from "../../../plugins/things/owner-access.ts";
+export type { Requirement } from "../../../plugins/things/requires.ts";
+export { serveSelections } from "../../../plugins/things/selection-list.ts";
 export { type InterfaceHolder, thingAs } from "../../../plugins/things/thing-as.ts";
 export { thingInterface } from "../../../plugins/things/thing-interface.ts";
 export {
@@ -76,11 +104,12 @@ export {
 	thingServer,
 	workspaceServer,
 } from "../../../plugins/things/thing-server.ts";
-export { makeThing, makeWorkspace } from "../../../plugins/things/things-object.ts";
+export { makeThing, makeWorkspace, setRowFacts } from "../../../plugins/things/things-object.ts";
 export { callerKey } from "../../app.ts";
 // `/v1`'s, here too: a server facet checks its own trust boundaries with it, as every host does.
 export { checkValue } from "./check-value.ts";
 export * from "./control.ts";
+export { loadProvider } from "./providers.ts";
 export { SessionAgent } from "./session-agent.ts";
 
 /** The server's process values, for plugins: what only the base has. */

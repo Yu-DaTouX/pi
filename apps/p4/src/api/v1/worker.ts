@@ -2,7 +2,8 @@
 // what keeps it alive (`WorkerBusy`), both served by the base, and the parts of Durable and pi-ai worker plugins build
 // on (one instance per worker, the versions p4 ships: a plugin inlines neither). The built-in plugins' worker contracts
 // (target-api.md §2): the things layer's (`thingHarness`, `HeldThing`, `HarnessSession`, `HarnessPart`, ...) and the
-// harness's (`HarnessPlugins`, `HarnessSettings`, `againWhen`, `chord`, ...); later items add theirs. Durable's
+// harness's (`HarnessPlugins`, `HarnessSettings`, `againWhen`, `chord`, ...) and the environments plugin's machine
+// kinds' environments (`MachineEnvs`); later items add theirs. Durable's
 // harness, its store storage and registry, pi-ai's `createModels` and the image fitting are here for the harness
 // plugin, which must share the worker's one Durable; its task tokens (`ToolTask`, ...) for an always-installed
 // extension's hooks; its agent document (`AgentDoc`) for reading a conversation's agent in a commit; code mode
@@ -86,6 +87,7 @@ export { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 export { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 export { StoreStorage } from "@earendil-works/pi-durable/storage/store";
 export { createCodingTools, type ImageProcessor } from "@earendil-works/pi-durable/tools";
+export { type MachineEnvironment, MachineEnvs } from "../../../plugins/environments/contract.worker.ts";
 export { againWhen } from "../../../plugins/harness/again-when.ts";
 export {
 	type Deadline,
@@ -98,6 +100,8 @@ export {
 	SessionHarness,
 	SessionSettings,
 } from "../../../plugins/harness/contract.worker.ts";
+// The providers plugin's request code by kind: a model provider kind's requests on the worker (target §7, §19).
+export { ModelProviderCode, type ModelProviderRequests } from "../../../plugins/providers/contract.worker.ts";
 export {
 	type AgentMade,
 	type AgentMake,
@@ -118,6 +122,7 @@ export {
 	thingHarness,
 } from "../../../plugins/things/contract.worker.ts";
 export { chord, withChordHost } from "./chord-scope.ts";
+export { loadProvider } from "./providers.ts";
 
 /** A session worker's process values, for plugins: what only the base has. */
 export type WorkerRuntime = {

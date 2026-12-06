@@ -1,65 +1,119 @@
-// `WorkspaceSwitcher` (the token is `/v1/web`'s, `contract.web.ts`): Elanor's project switcher over the person's
-// topmost workspaces and Home. The roots are the page's own list (`screen: PAGE_SCREEN`), which the frame holds for
-// the page's life, so opening the menu fetches nothing and a navigation keeps the one hold; "More" pages it. A pick
-// navigates to the workspace's own address (the page host writes its view in place) or to home.
+// `WorkspaceSwitcher` (the token is `/v1/web`'s, `contract.web.ts`): Elanor's project switcher as the app switcher
+// (`switcher.ts`): Home, Pi for a reader present there, then every app the reader can reach, grouped (each anchored
+// app's roots under its title, the global apps under "Apps"), those on the current path first, each a link to its
+// destination; at home an owner's "Use as home for everyone", its failure under it. What it reaches off the path is the
+// page hold's (`app-reach.tsx`), so opening it fetches nothing.
 
 import { ProjectSwitcher } from "@earendil-works/elanor-react";
-import { homePath, navigate, targetPath, useAction, useMessages, usePopup, useRoots } from "@earendil-works/p4/v1/web";
+import {
+	followLink,
+	homePath,
+	type PageShown,
+	useAction,
+	useMessages,
+	useMessageText,
+	usePopup,
+} from "@earendil-works/p4/v1/web";
+import { Fragment, type MouseEvent, type ReactNode } from "react";
+import { ErrorLine } from "./error-line.tsx";
 import { messages } from "./messages.ts";
+import { type SwitcherEntry, type SwitcherGroup, useSwitcher } from "./switcher.ts";
 import styles from "./workspace-switcher.module.css";
 
-/**
- * The screen the switcher's list belongs to: the page, not a history entry (`useScreenId`'s default), so the frame's
- * hold of the person's roots serves it for the page's life and a navigation opens no new list.
- */
-export const PAGE_SCREEN = "p4.page";
-
-/** The switcher: `current` on its trigger, Home and the roots in its menu. */
-export function WorkspaceSwitcherPart({ current }: { readonly current: string }) {
+/** The switcher of `page`: its trigger names where the page is, its menu Home, Pi and the apps. */
+export function WorkspaceSwitcherPart({ page }: { readonly page: PageShown }) {
 	const { t } = useMessages(messages);
-	const roots = useRoots({ screen: PAGE_SCREEN });
+	const switcher = useSwitcher(page);
+	const texts = useSwitcherTexts();
 	const action = useAction();
 	const popup = usePopup();
 	return (
 		<ProjectSwitcher.Root {...popup}>
 			<ProjectSwitcher.Trigger className={styles.trigger} data-switcher="">
-				<span className={styles.label}>{current}</span>
+				<span className={styles.label}>{switcher.current}</span>
 			</ProjectSwitcher.Trigger>
 			<ProjectSwitcher.Portal>
 				<ProjectSwitcher.Positioner align="start" sideOffset={4}>
 					<ProjectSwitcher.Popup data-switcher-popup="">
-						<ProjectSwitcher.Item data-switcher-home="" onClick={() => navigate(homePath([]))}>
+						<SwitcherLink data={{ "data-switcher-home": "" }} path={homePath([])}>
 							{t("home")}
-						</ProjectSwitcher.Item>
-						{roots.kind === "ready" && roots.rows.length > 0 ? (
+						</SwitcherLink>
+						{switcher.pi === undefined ? null : (
+							<SwitcherLink data={{ "data-switcher-pi": "" }} path={switcher.pi.path}>
+								{switcher.pi.name}
+							</SwitcherLink>
+						)}
+						{switcher.groups.map((group) => (
+							<Fragment key={group.key}>
+								<ProjectSwitcher.Separator />
+								<ProjectSwitcher.Group data-switcher-group={group.key}>
+									<ProjectSwitcher.GroupLabel>{texts.group(group)}</ProjectSwitcher.GroupLabel>
+									{group.entries.map((entry) => (
+										<SwitcherLink
+											data={{
+												"data-switcher-app": entry.app.app,
+												...(entry.kind === "root" ? { "data-switcher-root": entry.root.id } : {}),
+											}}
+											key={entry.key}
+											path={entry.path}
+										>
+											{texts.entry(entry)}
+										</SwitcherLink>
+									))}
+								</ProjectSwitcher.Group>
+							</Fragment>
+						))}
+						{switcher.setHome === undefined ? null : (
 							<>
 								<ProjectSwitcher.Separator />
-								<ProjectSwitcher.Group>
-									<ProjectSwitcher.GroupLabel>{t("workspaces")}</ProjectSwitcher.GroupLabel>
-									{roots.rows.map((row) => (
-										<ProjectSwitcher.Item
-											data-switcher-root={row.workspace}
-											key={row.workspace}
-											onClick={() => navigate(targetPath({ kind: "workspace", workspace: row.workspace }))}
-										>
-											{row.name}
-										</ProjectSwitcher.Item>
-									))}
-									{roots.moreAfter ? (
-										<ProjectSwitcher.Item
-											closeOnClick={false}
-											data-switcher-more=""
-											onClick={() => action.run((ctx) => roots.more(ctx))}
-										>
-											{t("more")}
-										</ProjectSwitcher.Item>
-									) : null}
-								</ProjectSwitcher.Group>
+								<ProjectSwitcher.Item
+									closeOnClick={false}
+									data-switcher-set-home=""
+									disabled={action.pending}
+									onClick={() => action.run(switcher.setHome!)}
+								>
+									{t("useAsHome")}
+								</ProjectSwitcher.Item>
 							</>
-						) : null}
+						)}
+						<ErrorLine text={action.error} />
 					</ProjectSwitcher.Popup>
 				</ProjectSwitcher.Positioner>
 			</ProjectSwitcher.Portal>
 		</ProjectSwitcher.Root>
 	);
+}
+
+/** A menu entry that is a link to `path`: a plain pick navigates on the page, any other click is the browser's. */
+function SwitcherLink(props: {
+	readonly path: string;
+	readonly data: Readonly<Record<string, string>>;
+	readonly children: ReactNode;
+}) {
+	return (
+		<ProjectSwitcher.LinkItem
+			{...props.data}
+			closeOnClick
+			href={props.path}
+			onClick={(event: MouseEvent) => followLink(event, props.path)}
+		>
+			{props.children}
+		</ProjectSwitcher.LinkItem>
+	);
+}
+
+/**
+ * The switcher's texts: a group's title (an anchored app's title, "Apps" for the global apps) and an entry's (a global
+ * app's title, an anchored app's root by its workspace's name: its group names the app).
+ */
+export function useSwitcherTexts(): {
+	readonly group: (group: SwitcherGroup) => string;
+	readonly entry: (entry: SwitcherEntry) => string;
+} {
+	const { t } = useMessages(messages);
+	const text = useMessageText();
+	return {
+		group: (group) => (group.kind === "global" ? t("apps") : text(group.app.title)),
+		entry: (entry) => (entry.kind === "global" ? text(entry.app.title) : entry.root.name),
+	};
 }

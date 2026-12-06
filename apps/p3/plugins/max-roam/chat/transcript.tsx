@@ -58,12 +58,13 @@ import { useReveal, useRevealing } from "./reveal.ts";
 /** An answer to quote: its row's key (which names it) and its text. */
 type QuotedAnswer = { readonly key: string; readonly text: string };
 
-// PORT: `Quoting` lived in prompt.tsx (the composer's quoting actions), which is data wiring and not ported. The
-// shape is kept so the pane's quoting props read as they did; the wiring layer provides the actions.
+/** The composer's quoting actions, provided by the wiring layer (session-view.tsx). */
 export type Quoting = {
+	/** A finished answer, quoted whole. */
 	readonly answer: (answer: QuotedAnswer) => void;
 	/** Markdown, quoted in the text. */
 	readonly text: (markdown: string) => void;
+	/** Text selected in the agent's prose, quoted in the text as Markdown, its code fenced. */
 	readonly selection: (selection: SelectionMenu.SelectionMenuSelection) => void;
 };
 
@@ -803,9 +804,8 @@ export const ConversationPane = memo(function ConversationPane({
 		const timer = setTimeout(() => setLeaving(undefined), leaveTime());
 		return () => clearTimeout(timer);
 	}, [leaving]);
-	const lastKey = items.at(-1)?.key;
 	const drawItem = useCallback(
-		(item: ChatItem) => (
+		(item: ChatItem, last: boolean) => (
 			<div className={styles.row}>
 				<ItemView
 					item={item}
@@ -815,11 +815,11 @@ export const ConversationPane = memo(function ConversationPane({
 					onDetail={onDetail}
 					quoting={quoting}
 					onFillGap={onFillGap}
-					onRetry={item.key === lastKey ? onRetry : undefined}
+					onRetry={last ? onRetry : undefined}
 				/>
 			</div>
 		),
-		[tools, reader, detail, onDetail, quoting, onFillGap, onRetry, lastKey],
+		[tools, reader, detail, onDetail, quoting, onFillGap, onRetry],
 	);
 	return (
 		<AgentTextMenu>

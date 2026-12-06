@@ -10,7 +10,7 @@
 
 import type { Context } from "@earendil-works/p3/v1";
 import { defineComponent } from "@earendil-works/p3/v1/web";
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 
 /** What the composer is placed with. */
 export type ComposerProps = {
@@ -23,7 +23,8 @@ export type ComposerProps = {
 	readonly workspace: string;
 	/**
 	 * Sends the message's text. The field empties at once; a rejected send comes back before what was written since,
-	 * with the reason above the field. Read at send time: a new function each render is fine.
+	 * with the reason above the field (for `REFUSED_WITH_NOTICE`, `notice` gives the reason). Read at send time: a new
+	 * function each render is fine.
 	 */
 	readonly send: (text: string, context: Context) => Promise<unknown>;
 	/**
@@ -37,11 +38,45 @@ export type ComposerProps = {
 	 */
 	readonly sending?: { readonly text: string; readonly sent: Promise<unknown> } | undefined;
 	/**
+	 * An event notice from the placing view (a refused model pick), shown above the field before the draft's notices;
+	 * its × and the next send call `onClose`. Keep the same object while it shows: a new one renders the composer's
+	 * root again.
+	 */
+	readonly notice?: { readonly text: string; readonly onClose: () => void } | undefined;
+	/**
 	 * Items for the row below the field that are not sent (model pickers, figures). Memoize it: a new element renders
 	 * the composer's root again.
 	 */
 	readonly footer?: ReactNode;
+	/** Receives this composer's own handle (not another composer's of the same draft), to quote into it. */
+	readonly ref?: Ref<ComposerHandle> | undefined;
 };
+
+/** What a placing view can do with the composer it placed. */
+export type ComposerHandle = {
+	/**
+	 * Inserts `quote` at the caret (at the end if the text never had one) and focuses the text after it, also on a touch
+	 * screen, as the person asked to reply. Call it in the press's handler: iOS raises the keyboard only for a focus made
+	 * there.
+	 */
+	readonly quote: (quote: Quote) => void;
+};
+
+/** What a placing view quotes into the composer (`ComposerHandle.quote`). */
+export type Quote =
+	/** Markdown quoted in the text (a selection, its code fenced; a note): on its own line, then a new paragraph. */
+	| { readonly kind: "text"; readonly markdown: string }
+	/**
+	 * A whole answer, named by `key`: in the text when short (the composer's rule), else as a quote chip, once per
+	 * `key`.
+	 */
+	| { readonly kind: "answer"; readonly key: string; readonly markdown: string };
+
+/**
+ * What a placing view's `send` rejects with when its `notice` says why (a model pick refused before the message could
+ * go): the text comes back, with no second notice. A string, so it compares equal across plugin bundles.
+ */
+export const REFUSED_WITH_NOTICE = "transcript.composer.refused-with-notice";
 
 /** The composer (see `ComposerProps`); offered by the transcript plugin's web facet. */
 export const Composer = defineComponent<ComposerProps>("transcript.composer");

@@ -1,17 +1,19 @@
 // The things plugin's contract for web facets (target §5): `thingPage`, `workspacePage` and `pluginTitle`
-// (`thing-page.ts`), the hooks a kind's views use (`useThing`, `useWorkspace`; `useAction`, `useErrorText`,
+// (`thing-page.ts`), apps (`appView`, `apps.ts`), a target's path rows (`path-rows.ts`), the view host
+// (`view-host.ts`), the hooks a kind's views use (`useThing`, `useWorkspace`; `useAction`, `useErrorText`,
 // `useMessageText`; `useNames`; making a thing, `useMakeIn`), and the types they take (`ThingViewProps`, `MakeProps`).
 // The page components' tokens (`Settings`, `WhatIsHere`, `WhoIsHere`, `AddThing`, `Invite`, `ShareAndTicks`,
-// `ManageDialog`, `FromLabel`, `SettingsButton`, `SheetFrame`), the list hooks and Who may's (`lists-page.ts`,
-// `who-may-page.ts`), a kind's parts embedded (`thing-part.ts`), the views' order (`use-view-order.ts`) and whether a
-// component renders inside a hosted view (`hosted-view-scope.ts`). Tokens,
-// data and hooks only: the base bundle carries this file (`/v1/web` re-exports it); the components behind the tokens
-// are the things plugin's web facet's (`web.tsx`), so a live apply of the plugin changes them on every open page.
+// `ManageDialog`, `FromLabel`, `SettingsButton`, `SheetFrame`, `PersonDetails`), the list hooks and Who may's
+// (`lists-page.ts`, `who-may-page.ts`), a kind's parts embedded (`thing-part.ts`), the views' order
+// (`use-view-order.ts`), which app draws (`keepsApp`, `app-order.ts`) and whether a component renders inside a hosted
+// view (`hosted-view-scope.ts`). Tokens, data and hooks only: the base bundle carries this file (`/v1/web` re-exports
+// it); the components behind the tokens are the things plugin's web facet's (`web.tsx`), so a live apply of the plugin
+// changes them on every open page.
 
 import { BACKGROUND_CONTEXT, type Context, type Contract, type P4Principal } from "@earendil-works/p4/v1";
 import { defineComponent, type OnPiece, type Target, useHost } from "@earendil-works/p4/v1/web";
 import { type ReactNode, useCallback, useState } from "react";
-import type { Origin, Party } from "./contract.ts";
+import type { Party } from "./contract.ts";
 import { type MakeFields, makeThrough } from "./held-make.ts";
 import type { AnyKind, ThingKind } from "./kind.ts";
 import type { ListOf } from "./lists-page.ts";
@@ -19,30 +21,41 @@ import type { PageShown } from "./page-view.ts";
 import { useErrorText } from "./texts.ts";
 import { Workspace } from "./workspace.ts";
 
-export { type AppEntry, type AppRegistry, type AppShows, composeAppEntries } from "./app-entries.ts";
+export { keepsApp } from "./app-order.ts";
+export {
+	type AppProps,
+	Apps,
+	type AppView,
+	appView,
+	type RegisteredApp,
+	type RegisteredApps,
+} from "./apps.ts";
+export { compareNames, matchesWords } from "./fold.ts";
 export type { MakeProps } from "./hooks.ts";
 export { useHostedRoute } from "./hosted-route.ts";
 export { InHostedView, useHostedView } from "./hosted-view-scope.ts";
-export { type InheritedAppAnswer, useInheritedApp } from "./inherited-app.ts";
 export {
 	type ListFrom,
-	type ListHold,
 	type ListOf,
 	type ListScreen,
-	useChildren,
+	type PagedHold,
+	useAgentsPicker,
+	useArchived,
+	useDescendants,
 	useLinkable,
 	useLocate,
 	useManagedThings,
+	usePeople,
 	usePicker,
-	useRoots,
+	useSelection,
 	useThings,
-	useWorkspacePeople,
+	type WholeHold,
 } from "./lists-page.ts";
 export { type Names, useAgentName, useNames } from "./names.ts";
-export { useOpenWorkspace } from "./open-workspace.ts";
 export { type PageHoldEntry, PageHolds, pageHold } from "./page-holds.ts";
-export { type PageContent, type PageShown, usePageView } from "./page-view.ts";
-export { useGroup, useMe } from "./people-page.ts";
+export { type PageContent, PageHostBinding, type PageShown, usePageView } from "./page-view.ts";
+export { type PathRows, usePathRows } from "./path-rows.ts";
+export { useGroup, useMe, usePerson } from "./people-page.ts";
 export { messageOf, useErrorText, useMessageText } from "./texts.ts";
 export { type InterfaceHold, useThingAs } from "./thing-as-page.ts";
 export {
@@ -75,22 +88,11 @@ export {
 	workspacePage,
 } from "./thing-page.ts";
 export { KindMake, type KindMakeProps, ThingPart, type ThingPartProps } from "./thing-part.ts";
-export {
-	type HomeOwner,
-	type Shown,
-	useViewChoices,
-	useViewOrder,
-	type ViewChoice,
-	type ViewOwner,
-	type ViewPick,
-} from "./use-view-order.ts";
-export type { HomeShowing } from "./view-order.ts";
+export { type Shown, useViewChoices, useViewOrder, type ViewChoice, type ViewPick } from "./use-view-order.ts";
+export { useOpenWorkspace, useViewHost, type ViewHost, ViewHostProvider } from "./view-host.ts";
 export {
 	type GroupViewProps,
 	groupView,
-	type HomeView,
-	type HomeViewProps,
-	homeView,
 	type PersonViewProps,
 	personView,
 	type WorkspaceView,
@@ -109,7 +111,7 @@ export type HostedViewProps = {
 
 /**
  * Shows a registered view of `target` as a hosted part (target §18, §21): hands it its piece and receives each change.
- * An app view runs through the base's app route; a view not offered to this reader shows "Not available".
+ * A view not offered to this reader shows "Not available"; no app is applied inside it.
  */
 export const HostedView = defineComponent<HostedViewProps>("things.hosted-view");
 
@@ -175,8 +177,17 @@ export const ManageDialog = defineComponent<
 	)
 >("things.manage-dialog");
 
-/** Where something comes from, under the hidden-names rule: "set here", "from Coding", "from above". */
-export const FromLabel = defineComponent<{ readonly origin: Origin }>("things.from-label");
+/**
+ * Where something comes from: "set here" (`from` null), else "from Coding", the workspace above (on the reader's own
+ * path: its name is theirs to see).
+ */
+export const FromLabel = defineComponent<{ readonly from: string | null }>("things.from-label");
+
+/**
+ * A person's details as they and the owners see them (target §10, §18): their name (with Rename for themself), the
+ * owner flag and their groups; nothing for anyone else. The person page and `/me` show it.
+ */
+export const PersonDetails = defineComponent<{ readonly person: string }>("things.person-details");
 
 /** A gear that opens `workspace`'s Settings through the nearest view host. */
 export const SettingsButton = defineComponent<{ readonly workspace: string }>("things.settings-button");

@@ -74,13 +74,14 @@ sealed class PageHost : IPageView
 	/// <summary>Starts the web view in <paramref name="started"/>, then signs in.</summary>
 	public async Task StartAsync(Task<CoreWebView2Environment> started)
 	{
-		var ready = await started;
-		if (model.Closed) return;
-		environment = ready;
-		ready.BrowserProcessExited += OnBrowserProcessExited;
-		// From the environment's start to the web view set up, a browser that ends is caught here, wherever it ended.
+		// From the environment's start to the web view set up, a browser that ends is caught here, wherever it ended, and
+		// any failure once the window closed meanwhile is dropped (the environment's own start among them).
 		try
 		{
+			var ready = await started;
+			if (model.Closed) return;
+			environment = ready;
+			ready.BrowserProcessExited += OnBrowserProcessExited;
 			HoldBrowser(ready);
 			await View.EnsureCoreWebView2Async(ready, PiWebView.ControllerOptions(ready, key));
 			if (model.Closed) return;
@@ -94,13 +95,13 @@ sealed class PageHost : IPageView
 			// Closed while it started (the window closed in its first moments).
 			return;
 		}
-		catch (Exception) when (BrowserExited)
+		catch (Exception) when (BrowserGone)
 		{
 			model.BrowserExited();
 			return;
 		}
 		// One that ended before ProcessFailed was subscribed is never told by it.
-		if (BrowserExited)
+		if (BrowserGone)
 		{
 			model.BrowserExited();
 			return;
@@ -203,7 +204,7 @@ sealed class PageHost : IPageView
 	}
 
 	/// <inheritdoc/>
-	public bool BrowserExited => browser switch
+	public bool BrowserGone => browser switch
 	{
 		BrowserProcess.Held held => held.Process.HasExited,
 		BrowserProcess.Ended => true,
@@ -228,13 +229,16 @@ sealed class PageHost : IPageView
 	public void Trust(Uri? origin) => bridge!.Trust(origin);
 
 	/// <inheritdoc/>
-	public long? AskForReady() => bridge!.Show();
+	public long? TakeNumber() => bridge!.TakeNumber();
+
+	/// <inheritdoc/>
+	public void AskForReady(long number) => bridge!.Show(number);
 
 	/// <inheritdoc/>
 	public Task InstalledAsync() => bridge!.InstalledAsync();
 
 	/// <inheritdoc/>
-	public void Navigate(Uri link) => core!.Navigate(link.ToString());
+	public void Navigate(string link) => core!.Navigate(link);
 
 	/// <inheritdoc/>
 	public bool ScriptServes(Uri origin) => bridge!.ScriptServes(origin);
@@ -245,18 +249,14 @@ sealed class PageHost : IPageView
 	/// <inheritdoc/>
 	public void EndApp(Exception error) => App.End(error);
 
-	/// <summary>Tells the model if the script <paramref name="sent"/> fails, with the document it was sent to.</summary>
-	async void ObserveScript(Task sent)
+	/// <summary>
+	/// Tells the model if the script <paramref name="sent"/> fails, with what it was sent to (taken now), on a later
+	/// turn of the dispatcher (ScriptFailure): never in the middle of the event that sent it.
+	/// </summary>
+	void ObserveScript(Task sent)
 	{
 		var to = model.Sending;
-		try
-		{
-			await sent;
-		}
-		catch (Exception error)
-		{
-			model.ScriptFailed(error, to);
-		}
+		Unawaited.Run(ScriptFailure.ObserveAsync(sent, error => model.ScriptFailed(error, to)), App.End);
 	}
 
 	void OnNavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
