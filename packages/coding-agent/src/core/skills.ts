@@ -361,6 +361,17 @@ function copyString(value: string): string {
  * `fileReadTool` names the tool that loads skill files; `indirect` names none, for a reader that
  * is reachable only through another tool.
  */
+/** One skill's entry in the `skills` prompt section. */
+export function formatSkillEntry(skill: Skill): string {
+	return [
+		"  <skill>",
+		`    <name>${escapeXml(skill.name)}</name>`,
+		`    <description>${escapeXml(skill.description)}</description>`,
+		`    <location>${escapeXml(skill.filePath)}</location>`,
+		"  </skill>",
+	].join("\n");
+}
+
 export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "bash" | "indirect" = "read"): string {
 	const visibleSkills = skills.filter((s) => !s.disableModelInvocation);
 
@@ -380,13 +391,7 @@ export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "b
 		"<available_skills>",
 	];
 
-	for (const skill of visibleSkills) {
-		lines.push("  <skill>");
-		lines.push(`    <name>${escapeXml(skill.name)}</name>`);
-		lines.push(`    <description>${escapeXml(skill.description)}</description>`);
-		lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
-		lines.push("  </skill>");
-	}
+	for (const skill of visibleSkills) lines.push(formatSkillEntry(skill));
 
 	lines.push("</available_skills>");
 

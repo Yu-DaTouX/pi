@@ -170,6 +170,21 @@ async function startFixtureRpc(options?: {
 }
 
 describe("native RPC session and host commands", () => {
+	it("get_session_stats carries the system context breakdown before and after a prompt", async () => {
+		const { session } = await startFixtureRpc();
+		const before = await sendRpc({ type: "get_session_stats" });
+		const sources = (before.data as { contextSources: { sections: Array<{ name: string; tokens: number }> } })
+			.contextSources;
+		expect(sources.sections.map((section) => section.name)).toContain("preamble");
+		expect(sources.sections.every((section) => section.tokens > 0)).toBe(true);
+
+		await session.prompt("hello");
+		const after = await sendRpc({ type: "get_session_stats" });
+		const data = after.data as { contextSources: unknown; totalMessages: number };
+		expect(data.totalMessages).toBeGreaterThan(0);
+		expect(data.contextSources).toEqual(session.getContextSources());
+	});
+
 	it("supports get_tree(slim), navigate_tree, set_label, reload, and get_package_resources", async () => {
 		const { session, extPath } = await startFixtureRpc();
 		const sm = session.sessionManager;

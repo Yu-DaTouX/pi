@@ -84,6 +84,7 @@ import {
 	prepareCompaction,
 	shouldCompact,
 } from "./compaction/index.ts";
+import { buildContextSources, type ContextSources } from "./context-sources.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -4778,6 +4779,21 @@ export class AgentSession {
 			overheadUsage,
 			contextUsage: this.getContextUsage(),
 		};
+	}
+
+	/** Estimated tokens of what the system part of the next request is made of. */
+	getContextSources(): ContextSources {
+		const options = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
+		const current = getCurrentSystemMessage(this.agent.state.messages);
+		return buildContextSources({
+			sections: current?.sections ?? buildSystemPromptSections(options),
+			forcedPrompt: options.forceSystemPrompt,
+			contextFiles: options.contextFiles,
+			skills: options.skills,
+			declaredTools: current?.toolsAdded ?? this.agent.state.tools,
+			tools: this.getAllTools(),
+			hiddenTools: this._hiddenDeclarations,
+		});
 	}
 
 	getContextUsage(): ContextUsage | undefined {

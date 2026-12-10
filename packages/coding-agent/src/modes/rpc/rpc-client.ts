@@ -7,12 +7,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import type {
-	PromptDisposition,
-	QueuedInputDisposition,
-	SessionStats,
-	TurnModelOverride,
-} from "../../core/agent-session.ts";
+import type { PromptDisposition, QueuedInputDisposition, TurnModelOverride } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { ProviderProtocolConfig } from "../../core/provider-protocol.ts";
@@ -28,6 +23,7 @@ import type {
 	RpcResponse,
 	RpcScopedModelEntry,
 	RpcSessionState,
+	RpcSessionStats,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
 
@@ -454,7 +450,7 @@ export class RpcClient {
 	/**
 	 * Get session statistics.
 	 */
-	async getSessionStats(): Promise<SessionStats> {
+	async getSessionStats(): Promise<RpcSessionStats> {
 		const response = await this.send({ type: "get_session_stats" });
 		return this.getData(response);
 	}

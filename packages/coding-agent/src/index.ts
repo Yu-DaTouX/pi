@@ -49,6 +49,12 @@ export {
 	serializeConversation,
 	shouldCompact,
 } from "./core/compaction/index.ts";
+export type {
+	ContextSourceEntry,
+	ContextSourceServer,
+	ContextSources,
+	ContextSourceTool,
+} from "./core/context-sources.ts";
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 // Extension system
 export type {
@@ -435,6 +441,7 @@ export {
 	type RpcExtensionUIResponse,
 	type RpcResponse,
 	type RpcSessionState,
+	type RpcSessionStats,
 	runPrintMode,
 	runRpcMode,
 } from "./modes/index.ts";

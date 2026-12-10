@@ -15,6 +15,7 @@ import type {
 } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { ContextSources } from "../../core/context-sources.ts";
 import type { ProviderProtocolConfig } from "../../core/provider-protocol.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { RuntimeCompactionOverrides } from "../../core/settings-manager.ts";
@@ -22,6 +23,8 @@ import type { SourceInfo } from "../../core/source-info.ts";
 import type { ProjectTrustDecision } from "../../core/trust-manager.ts";
 
 export type RpcEntryView = "preview" | "compaction" | "leaf";
+/** `get_session_stats` data: the session stats and what the system part of the next request is made of. */
+export type RpcSessionStats = SessionStats & { contextSources: ContextSources };
 export type RpcProjectedEntry = Pick<SessionEntry, "type" | "id" | "parentId" | "timestamp"> & Record<string, unknown>;
 export type RpcFlatTreeNode = Pick<SessionTreeNode, "label" | "labelTimestamp"> & {
 	entry: RpcProjectedEntry;
@@ -360,7 +363,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "abort_bash"; success: true }
 
 	// Session
-	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
+	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: RpcSessionStats }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "fork"; success: true; data: { text: string; cancelled: boolean } }

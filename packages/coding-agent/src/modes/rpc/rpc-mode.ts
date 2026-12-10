@@ -793,7 +793,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "get_session_stats": {
-				const stats = session.getSessionStats();
+				const stats = { ...session.getSessionStats(), contextSources: session.getContextSources() };
 				return success(id, "get_session_stats", stats);
 			}
 
