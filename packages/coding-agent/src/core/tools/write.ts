@@ -1,4 +1,4 @@
-import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
+import { mkdir as fsMkdir, open as fsOpen, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
@@ -28,12 +28,49 @@ export interface WriteOperations {
 	writeFile: (absolutePath: string, content: string) => Promise<void>;
 	/** Create directory recursively */
 	mkdir: (dir: string) => Promise<void>;
+	/**
+	 * Read the start of an existing text file, so an overwrite keeps its line endings. Resolves to undefined for a
+	 * missing or binary file. Without it, content is written as given.
+	 */
+	readStart?: (absolutePath: string) => Promise<string | undefined>;
+}
+
+// Enough to find the first line break of any text file worth keeping the line endings of.
+const START_BYTES = 64 * 1024;
+
+async function readStart(path: string): Promise<string | undefined> {
+	let file: Awaited<ReturnType<typeof fsOpen>> | undefined;
+	try {
+		file = await fsOpen(path, "r");
+		if (!(await file.stat()).isFile()) return undefined;
+		const buffer = Buffer.alloc(START_BYTES);
+		const { bytesRead } = await file.read(buffer, 0, START_BYTES, 0);
+		const start = buffer.subarray(0, bytesRead);
+		return start.includes(0) ? undefined : start.toString("utf-8");
+	} catch {
+		return undefined;
+	} finally {
+		await file?.close();
+	}
 }
 
 const defaultWriteOperations: WriteOperations = {
 	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
+	readStart,
 };
+
+/**
+ * `content` with the line endings of the file it overwrites: models write LF, and turning a CRLF file into LF
+ * rewrites every line in version control. Content without line breaks, or a file without one, is left as is.
+ */
+export function withExistingLineEnding(content: string, existingStart: string | undefined): string {
+	if (existingStart === undefined || !content.includes("\n")) return content;
+	const lf = existingStart.indexOf("\n");
+	if (lf === -1) return content;
+	const lfContent = content.replace(/\r\n/g, "\n");
+	return lf > 0 && existingStart[lf - 1] === "\r" ? lfContent.replace(/\n/g, "\r\n") : lfContent;
+}
 
 export interface WriteToolOptions {
 	/** Custom operations for file writing. Default: local filesystem */
@@ -77,8 +114,11 @@ export function createWriteToolDefinition(
 				await ops.mkdir(dir);
 				throwIfAborted();
 
+				const existingStart = await ops.readStart?.(absolutePath);
+				throwIfAborted();
+
 				// Write the file contents.
-				await ops.writeFile(absolutePath, content);
+				await ops.writeFile(absolutePath, withExistingLineEnding(content, existingStart));
 				throwIfAborted();
 
 				return {
