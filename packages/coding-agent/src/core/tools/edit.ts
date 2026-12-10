@@ -7,9 +7,11 @@ import {
 	applyEditsToNormalizedContent,
 	applyReplacementsToOriginal,
 	type Edit,
+	EditNotFoundError,
 	generateEditDiff,
 	normalizeToLF,
 } from "./edit-diff.ts";
+import { editNotFoundHint } from "./edit-hint.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
@@ -185,11 +187,18 @@ export function createEditToolDefinition(
 				// Strip BOM before matching. The model will not include an invisible BOM in oldText.
 				const { bom, text: content } = splitBom(rawContent);
 				const normalizedContent = normalizeToLF(content);
-				const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(
-					normalizedContent,
-					edits,
-					path,
-				);
+				let applied: ReturnType<typeof applyEditsToNormalizedContent>;
+				try {
+					applied = applyEditsToNormalizedContent(normalizedContent, edits, path);
+				} catch (error) {
+					if (!(error instanceof EditNotFoundError)) throw error;
+					const hint = editNotFoundHint(normalizedContent, edits[error.editIndex].oldText, {
+						bom: bom.length > 0,
+						crlf: content !== normalizedContent,
+					});
+					throw hint ? new Error(`${error.message}\n${hint}`) : error;
+				}
+				const { baseContent, newContent, replacements } = applied;
 				// Diff before writing, so diff computation cannot fail after the write.
 				const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
 				throwIfAborted();

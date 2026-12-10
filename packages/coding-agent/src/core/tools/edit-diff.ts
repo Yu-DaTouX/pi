@@ -293,14 +293,27 @@ function countOccurrences(content: string, oldText: string): number {
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
+/** An edit whose oldText is not in the file; `editIndex` names it so the caller can say what the file has instead. */
+export class EditNotFoundError extends Error {
+	readonly editIndex: number;
+
+	constructor(message: string, editIndex: number) {
+		super(message);
+		this.name = "EditNotFoundError";
+		this.editIndex = editIndex;
+	}
+}
+
 function getNotFoundError(path: string, editIndex: number, totalEdits: number): Error {
 	if (totalEdits === 1) {
-		return new Error(
+		return new EditNotFoundError(
 			`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`,
+			editIndex,
 		);
 	}
-	return new Error(
+	return new EditNotFoundError(
 		`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`,
+		editIndex,
 	);
 }
 
