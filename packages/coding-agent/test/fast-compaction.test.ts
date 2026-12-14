@@ -698,5 +698,63 @@ describe("fastCompact execution", () => {
 				cwd: dir,
 			}),
 		).toBeNull();
+
+		// Invariant 4: context_edit after lastRequest.mark invalidates precomputeFastSummary
+		const baseLastRequest = {
+			provider: "test",
+			modelId: "test-model",
+			api: "openai-completions",
+			payload: { model: "test-model", messages: [{ role: "user", content: "hi" }], max_tokens: 64_000 },
+			mark: { role: "toolResult", timestamp: 1002, toolCallId: "c1" },
+			fixedTokens: 4_000,
+		};
+		const editedAfterMark: SessionEntry[] = [
+			...anchorBranch,
+			{
+				type: "context_edit",
+				id: "ce-mark",
+				parentId: "e4",
+				timestamp: "2026-12-14T00:00:25Z",
+				targetId: "e3",
+				replacement: null,
+			},
+		];
+		expect(
+			await precomputeFastSummary({
+				branchEntries: editedAfterMark,
+				settings,
+				tokensAtAnchor: 325_000,
+				model,
+				streamFn,
+				cwd: dir,
+				lastRequest: baseLastRequest,
+			}),
+		).toBeNull();
+
+		// Invariant 5: custom_message after lastRequest.mark is included in tail text
+		capturedInstruction = "";
+		const withCustomAfterMark: SessionEntry[] = [
+			...anchorBranch,
+			{
+				type: "custom_message",
+				id: "cm-after",
+				parentId: "e4",
+				timestamp: "2026-12-14T00:00:28Z",
+				customType: "note",
+				content: "CUSTOM_MARKER_AFTER_MARK",
+				display: true,
+			},
+		];
+		const customArtifact = await precomputeFastSummary({
+			branchEntries: withCustomAfterMark,
+			settings,
+			tokensAtAnchor: 325_000,
+			model,
+			streamFn,
+			cwd: dir,
+			lastRequest: baseLastRequest,
+		});
+		expect(customArtifact).not.toBeNull();
+		expect(capturedInstruction).toContain("CUSTOM_MARKER_AFTER_MARK");
 	});
 });

@@ -933,10 +933,19 @@ function messagesAfterMark(branchEntries: readonly SessionEntry[], mark: Capture
 		}
 	}
 	if (at < 0) return null;
-	const out: AgentMessage[] = [];
+	// If a compaction or context_edit occurred after the captured provider payload,
+	// the cached prefix payload is stale and must not be reused.
+	const postEntries = new Set<SessionEntry>();
 	for (let i = at + 1; i < branchEntries.length; i++) {
 		const entry = branchEntries[i];
-		if (entry.type === "message") out.push(entry.message);
+		if (entry.type === "compaction" || entry.type === "context_edit") return null;
+		postEntries.add(entry);
+	}
+	if (postEntries.size === 0) return [];
+	const projection = buildSessionProjection(branchEntries as SessionEntry[]);
+	const out: AgentMessage[] = [];
+	for (const projected of projection.entries) {
+		if (postEntries.has(projected.sourceEntry)) out.push(...projected.messages);
 	}
 	return out;
 }
@@ -1604,15 +1613,17 @@ export async function finalizeSpeculativeCompaction(
 		return null;
 	}
 
+	const reserve = preparation.settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	const effectiveWindow = Math.min(windowSize, threshold + reserve);
 	const budgets = computeAppendixBudgets({
-		window: windowSize,
+		window: effectiveWindow,
 		summaryTokens,
 		keptTokens: tailTokens,
 		fixedTokens,
 	});
 	const files = computeFileLists(artifact.fileOps);
 
-	const reinjectPromise = (async () => {
+	const current = await (async () => {
 		if (!enableReinject) {
 			return { block: "", files: [] as Array<{ path: string; included: boolean; tokens?: number }> };
 		}
@@ -1628,7 +1639,9 @@ export async function finalizeSpeculativeCompaction(
 		}
 	})();
 
-	const snapshotPromise = (async (): Promise<{
+	if (signal?.aborted) return null;
+
+	const snapshotOutcome = await (async (): Promise<{
 		snapshot: { path: string; bytes: number } | null;
 		snapshotError?: string;
 	}> => {
@@ -1644,7 +1657,6 @@ export async function finalizeSpeculativeCompaction(
 		}
 	})();
 
-	const [current, snapshotOutcome] = await Promise.all([reinjectPromise, snapshotPromise]);
 	if (signal?.aborted) return null;
 
 	const finalSummary =
