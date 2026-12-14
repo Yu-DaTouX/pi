@@ -17,7 +17,7 @@ describe.skipIf(!process.env.OPENAI_API_KEY || !process.env.ANTHROPIC_API_KEY)(
 	"OpenAI Responses reasoning replay e2e",
 	() => {
 		it("skips reasoning-only history after an aborted turn", { retry: 2 }, async () => {
-			const model = getModel("openai", "gpt-5-mini");
+			const model = getModel("openai", "gpt-5.4-mini");
 
 			const apiKey = getEnvApiKey("openai");
 			if (!apiKey) {
@@ -89,7 +89,7 @@ describe.skipIf(!process.env.OPENAI_API_KEY || !process.env.ANTHROPIC_API_KEY)(
 			// 5. Without fix: OpenAI returns 400 "function_call without required reasoning item"
 			// 6. With fix: tool calls/results converted to text, conversation continues
 
-			const modelA = getModel("openai", "gpt-5-mini");
+			const modelA = getModel("openai", "gpt-5.4-mini");
 			const modelB = getModel("openai", "gpt-5.5");
 
 			const apiKey = getEnvApiKey("openai");
