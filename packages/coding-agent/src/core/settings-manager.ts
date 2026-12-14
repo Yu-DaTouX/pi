@@ -282,6 +282,7 @@ export interface RuntimeCompactionOverrides {
 	strategy?: CompactionStrategy;
 	reinjectFiles?: boolean;
 	historySnapshot?: boolean;
+	precompact?: boolean;
 }
 
 function readEnvCompactionOverrides(): RuntimeCompactionOverrides {
@@ -315,6 +316,12 @@ function readEnvCompactionOverrides(): RuntimeCompactionOverrides {
 		overrides.historySnapshot = false;
 	} else if (rawSnapshot === "1" || rawSnapshot === "true") {
 		overrides.historySnapshot = true;
+	}
+	const rawPrecompact = process.env.PI_COMPACTION_PRECOMPACT?.trim();
+	if (rawPrecompact === "0" || rawPrecompact === "false") {
+		overrides.precompact = false;
+	} else if (rawPrecompact === "1" || rawPrecompact === "true") {
+		overrides.precompact = true;
 	}
 	return overrides;
 }
@@ -967,6 +974,7 @@ export class SettingsManager {
 		}
 		if (patch.reinjectFiles !== undefined) next.reinjectFiles = patch.reinjectFiles;
 		if (patch.historySnapshot !== undefined) next.historySnapshot = patch.historySnapshot;
+		if (patch.precompact !== undefined) next.precompact = patch.precompact;
 		this.runtimeCompactionOverrides = next;
 	}
 
@@ -1024,6 +1032,7 @@ export class SettingsManager {
 		strategy?: CompactionStrategy;
 		reinjectFiles?: boolean;
 		historySnapshot?: boolean;
+		precompact?: boolean;
 	} {
 		const compaction = this.settings.compaction;
 		const maxTokens =
@@ -1046,6 +1055,7 @@ export class SettingsManager {
 		const strategy = this.getCompactionStrategy();
 		const reinjectFiles = this.runtimeCompactionOverrides.reinjectFiles ?? compaction?.reinjectFiles;
 		const historySnapshot = this.runtimeCompactionOverrides.historySnapshot ?? compaction?.historySnapshot;
+		const precompact = this.runtimeCompactionOverrides.precompact ?? compaction?.precompact;
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(model),
@@ -1055,6 +1065,7 @@ export class SettingsManager {
 			...(strategy !== undefined ? { strategy } : {}),
 			...(reinjectFiles !== undefined ? { reinjectFiles } : {}),
 			...(historySnapshot !== undefined ? { historySnapshot } : {}),
+			...(precompact !== undefined ? { precompact } : {}),
 		};
 	}
 

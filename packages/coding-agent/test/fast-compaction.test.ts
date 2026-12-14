@@ -11,10 +11,13 @@ import {
 	effectiveCompactionThreshold,
 	estimateFixedPayloadTokens,
 	fastCompact,
+	finalizeSpeculativeCompaction,
 	formatUserMessagesBlock,
+	precomputeFastSummary,
 	prepareCompaction,
 	selectReinjectFiles,
 	shouldCompact,
+	shouldPrecompact,
 } from "../src/core/compaction/index.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -484,5 +487,216 @@ describe("fastCompact execution", () => {
 
 		expect(result.details?.path).toBe("chunked");
 		expect(observedReasoning).toEqual(["low"]);
+	});
+
+	it("guides compact summary length under ~1200 tokens and triggers precompact at 80%", () => {
+		const fastSettings = {
+			enabled: true,
+			reserveTokens: 16_384,
+			keepRecentTokens: 20_000,
+			maxTokens: 400_000,
+			windowRatio: 0.9,
+			strategy: "fast" as const,
+		};
+		expect(shouldPrecompact(319_999, 1_000_000, fastSettings)).toBe(false);
+		expect(shouldPrecompact(320_000, 1_000_000, fastSettings)).toBe(true);
+		expect(shouldPrecompact(400_000, 1_000_000, fastSettings)).toBe(true);
+		expect(shouldPrecompact(400_001, 1_000_000, fastSettings)).toBe(false);
+		expect(shouldPrecompact(350_000, 1_000_000, { ...fastSettings, precompact: false })).toBe(false);
+		expect(shouldPrecompact(350_000, 1_000_000, { ...fastSettings, strategy: "classic" })).toBe(false);
+	});
+
+	it("precomputes a prefix summary at anchor and commits post-anchor turns verbatim without loss", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-speculative-compact-"));
+		tempDirs.push(dir);
+		const targetFile = join(dir, "config.mjs");
+		writeFileSync(targetFile, "export const LIMIT = 2;\n", "utf8");
+		const sessionFile = join(dir, "session.jsonl");
+
+		const u1: AgentMessage = { role: "user", content: "Read config.mjs and audit shards", timestamp: 1000 };
+		const a1: AgentMessage = {
+			role: "assistant",
+			api: "openai-completions",
+			provider: "test",
+			model: "test-model",
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "c1", name: "edit", arguments: { path: "config.mjs" } }],
+			usage: makeUsage(320_000, 100),
+			timestamp: 1001,
+		};
+		const t1: AgentMessage = {
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "edit",
+			isError: false,
+			timestamp: 1002,
+			content: [{ type: "text", text: "updated config.mjs ".repeat(400) }],
+		};
+		const a2: AgentMessage = {
+			role: "assistant",
+			api: "openai-completions",
+			provider: "test",
+			model: "test-model",
+			stopReason: "stop",
+			content: [{ type: "text", text: "Done updating config.mjs" }],
+			usage: makeUsage(325_000, 80),
+			timestamp: 1003,
+		};
+		const anchorBranch: SessionEntry[] = [
+			{ type: "message", id: "e1", parentId: null, timestamp: "2026-12-14T00:00:00Z", message: u1 },
+			{ type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-14T00:00:01Z", message: a1 },
+			{ type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-14T00:00:02Z", message: t1 },
+			{ type: "message", id: "e4", parentId: "e3", timestamp: "2026-12-14T00:00:03Z", message: a2 },
+		];
+
+		const model = makeModel("openai-completions", { contextWindow: 1_000_000, maxTokens: 64_000 });
+		const settings = {
+			enabled: true,
+			reserveTokens: 16_384,
+			keepRecentTokens: 500,
+			maxTokens: 400_000,
+			windowRatio: 0.9,
+			strategy: "fast" as const,
+		};
+
+		let capturedInstruction = "";
+		const streamFn: StreamFn = async (m, _ctx, options) => {
+			const payload = (options as SimpleStreamOptions | undefined)?.onPayload?.({}, m) as {
+				messages?: Array<{ content?: string }>;
+			};
+			capturedInstruction = payload?.messages?.at(-1)?.content ?? "";
+			return streamResult({
+				role: "assistant",
+				api: m.api,
+				provider: m.provider,
+				model: m.id,
+				stopReason: "stop",
+				content: [{ type: "text", text: "## Goal\nAudit shards\n## Progress\n### Done\n- [x] Edited config.mjs" }],
+				usage: makeUsage(325_500, 120),
+				timestamp: Date.now(),
+			});
+		};
+
+		const artifact = await precomputeFastSummary({
+			branchEntries: anchorBranch,
+			settings,
+			tokensAtAnchor: 325_000,
+			model,
+			streamFn,
+			cwd: dir,
+			lastRequest: {
+				provider: "test",
+				modelId: "test-model",
+				api: "openai-completions",
+				payload: { model: "test-model", messages: [{ role: "user", content: "hi" }], max_tokens: 64_000 },
+				mark: { role: "toolResult", timestamp: 1002, toolCallId: "c1" },
+				fixedTokens: 4_000,
+			},
+		});
+
+		expect(artifact).not.toBeNull();
+		expect(artifact?.anchorEntryId).toBe("e4");
+		expect(capturedInstruction).toContain("under about 1200 tokens");
+
+		// Simulate disk edit and a brand-new post-anchor turn that pushes context past 400K.
+		writeFileSync(targetFile, "export const LIMIT = 5;\n", "utf8");
+		const u2: AgentMessage = { role: "user", content: "New turn after precompaction: keep LIMIT=5", timestamp: 2000 };
+		const a3: AgentMessage = {
+			role: "assistant",
+			api: "openai-completions",
+			provider: "test",
+			model: "test-model",
+			stopReason: "stop",
+			content: [{ type: "text", text: "Acknowledged LIMIT=5" }],
+			usage: makeUsage(410_000, 40),
+			timestamp: 2001,
+		};
+		const extendedBranch: SessionEntry[] = [
+			...anchorBranch,
+			{ type: "message", id: "e5", parentId: "e4", timestamp: "2026-12-14T00:01:00Z", message: u2 },
+			{ type: "message", id: "e6", parentId: "e5", timestamp: "2026-12-14T00:01:01Z", message: a3 },
+		];
+		const prep = prepareCompaction(extendedBranch, settings)!;
+		expect(prep).toBeDefined();
+
+		const committed = await finalizeSpeculativeCompaction({
+			artifact: artifact!,
+			preparation: prep,
+			branchEntries: extendedBranch,
+			model,
+			cwd: dir,
+			sessionFile,
+		});
+
+		expect(committed).not.toBeNull();
+		expect(committed?.firstKeptEntryId).toBe("e5");
+		expect(committed?.details?.precompacted).toBe(true);
+		expect(committed?.details?.path).toBe("prefix");
+		expect(committed?.summary).toContain("export const LIMIT = 5;");
+		expect(committed?.summary).toContain("<history-snapshot>");
+		expect(readFileSync(`${sessionFile}.history.txt`, "utf8")).toContain("updated config.mjs");
+
+		// Invariant 1: anchor missing after branch switch -> null (safe fallback)
+		const diverged = extendedBranch.filter((e) => e.id !== "e4");
+		expect(
+			await finalizeSpeculativeCompaction({
+				artifact: artifact!,
+				preparation: prep,
+				branchEntries: diverged,
+				model,
+				cwd: dir,
+			}),
+		).toBeNull();
+
+		// Invariant 2: context_edit after anchor -> null (safe fallback)
+		const withEdit: SessionEntry[] = [
+			...anchorBranch,
+			{
+				type: "context_edit",
+				id: "ce1",
+				parentId: "e4",
+				timestamp: "2026-12-14T00:00:30Z",
+				targetId: "e3",
+				replacement: null,
+			},
+			{ type: "message", id: "e5", parentId: "ce1", timestamp: "2026-12-14T00:01:00Z", message: u2 },
+		];
+		expect(
+			await finalizeSpeculativeCompaction({
+				artifact: artifact!,
+				preparation: prep,
+				branchEntries: withEdit,
+				model,
+				cwd: dir,
+			}),
+		).toBeNull();
+
+		// Invariant 3: first post-anchor entry is toolResult (not turn start) -> null (safe fallback)
+		const midTurnBranch: SessionEntry[] = [
+			...anchorBranch,
+			{
+				type: "message",
+				id: "e5-tr",
+				parentId: "e4",
+				timestamp: "2026-12-14T00:01:00Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "orphan",
+					toolName: "read",
+					isError: false,
+					timestamp: 2000,
+					content: [{ type: "text", text: "orphan" }],
+				},
+			},
+		];
+		expect(
+			await finalizeSpeculativeCompaction({
+				artifact: artifact!,
+				preparation: prep,
+				branchEntries: midTurnBranch,
+				model,
+				cwd: dir,
+			}),
+		).toBeNull();
 	});
 });

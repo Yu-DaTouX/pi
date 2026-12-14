@@ -79,10 +79,14 @@ import {
 	FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE,
 	fastCompact,
 	fastCompactionFailureInfo,
+	finalizeSpeculativeCompaction,
 	generateBranchSummary,
 	isFastCompactionAbortError,
+	precomputeFastSummary,
 	prepareCompaction,
+	type SpeculativeCompactionArtifact,
 	shouldCompact,
+	shouldPrecompact,
 } from "./compaction/index.ts";
 import { buildContextSources, type ContextSources } from "./context-sources.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
@@ -505,6 +509,14 @@ export class AgentSession {
 	private _fastCompactionFailures = 0;
 	private _fastCompactionLastFailureAt = 0;
 	private _pendingFastCompactionDiagnostic: Record<string, unknown> | undefined;
+	private _speculativeCompaction:
+		| {
+				anchorEntryId: string;
+				tokensAtAnchor: number;
+				abortController: AbortController;
+				promise: Promise<SpeculativeCompactionArtifact | null>;
+		  }
+		| undefined = undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -1605,6 +1617,7 @@ export class AgentSession {
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
 		this._disconnectFromAgent();
+		this._cancelSpeculativeCompaction();
 		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
@@ -2933,6 +2946,9 @@ export class AgentSession {
 		}
 
 		const previousModel = this.model;
+		if (!modelsAreEqual(previousModel, model)) {
+			this._cancelSpeculativeCompaction();
+		}
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
@@ -3179,6 +3195,35 @@ export class AgentSession {
 		const retryCallbacks = this._summarizationRetryCallbacks({ source: "compaction", reason });
 
 		if (preparation.settings.strategy === "fast") {
+			if (reason === "threshold" && !customInstructions && this._speculativeCompaction) {
+				const spec = this._speculativeCompaction;
+				this._speculativeCompaction = undefined;
+				const onAbort = () => spec.abortController.abort();
+				signal.addEventListener("abort", onAbort, { once: true });
+				try {
+					const artifact = await spec.promise;
+					if (signal.aborted) {
+						throw new Error("Compaction cancelled");
+					}
+					if (artifact) {
+						const committed = await finalizeSpeculativeCompaction({
+							artifact,
+							preparation,
+							branchEntries,
+							model: request.model,
+							cwd: this._cwd,
+							sessionFile: this.sessionFile,
+							signal,
+						});
+						if (committed) {
+							this._fastCompactionFailures = 0;
+							return committed;
+						}
+					}
+				} finally {
+					signal.removeEventListener("abort", onAbort);
+				}
+			}
 			const startedAt = Date.now();
 			const circuitOpen =
 				this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
@@ -3253,7 +3298,87 @@ export class AgentSession {
 		);
 	}
 
+	private _cancelSpeculativeCompaction(): void {
+		const spec = this._speculativeCompaction;
+		if (!spec) return;
+		this._speculativeCompaction = undefined;
+		spec.abortController.abort();
+	}
+
+	private _maybeStartSpeculativeCompaction(branchEntries: SessionEntry[], tokensAtAnchor: number): void {
+		if (this._compactionAbortController || this._autoCompactionAbortController) return;
+		const model = this.model;
+		const lastRequest = this._lastProviderRequestRef?.current;
+		if (!model || !lastRequest) return;
+		if (lastRequest.provider !== model.provider || lastRequest.modelId !== model.id) return;
+
+		const settings = this.settingsManager.getCompactionSettings(model);
+		if (!settings.enabled || settings.strategy !== "fast" || settings.precompact === false) return;
+
+		const now = Date.now();
+		if (
+			this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
+			now - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS
+		) {
+			return;
+		}
+
+		const anchorEntryId = branchEntries.at(-1)?.id;
+		if (!anchorEntryId) return;
+
+		const existing = this._speculativeCompaction;
+		if (existing) {
+			if (existing.anchorEntryId === anchorEntryId) return;
+			const anchorIdx = branchEntries.findIndex((e) => e.id === existing.anchorEntryId);
+			const anchorValid =
+				anchorIdx >= 0 &&
+				!branchEntries.slice(anchorIdx + 1).some((e) => e.type === "compaction" || e.type === "context_edit");
+			const threshold = Math.max(1, (model.contextWindow ?? 0) - settings.reserveTokens);
+			const effectiveLimit = settings.maxTokens ? Math.min(threshold, settings.maxTokens) : threshold;
+			if (anchorValid && tokensAtAnchor - existing.tokensAtAnchor < Math.floor(effectiveLimit * 0.25)) {
+				return;
+			}
+			this._cancelSpeculativeCompaction();
+		}
+
+		const abortController = new AbortController();
+		const branchSnapshot = [...branchEntries];
+		const requestSnapshot: CapturedProviderRequest = { ...lastRequest };
+		const promise = (async (): Promise<SpeculativeCompactionArtifact | null> => {
+			try {
+				const request = await this._getSummarizationRequestAuth(model, abortController.signal);
+				if (abortController.signal.aborted) return null;
+				return await precomputeFastSummary({
+					branchEntries: branchSnapshot,
+					settings,
+					tokensAtAnchor,
+					model: request.model,
+					apiKey: request.apiKey,
+					headers: request.headers,
+					env: request.env,
+					signal: abortController.signal,
+					thinkingLevel: request.thinkingLevel,
+					streamFn: this.agent.streamFunction,
+					retry: this.settingsManager.getRetrySettings(),
+					sessionId: this.sessionId,
+					cwd: this._cwd,
+					lastRequest: requestSnapshot,
+				});
+			} catch {
+				return null;
+			}
+		})();
+
+		this._speculativeCompaction = {
+			anchorEntryId,
+			tokensAtAnchor,
+			abortController,
+			promise,
+		};
+	}
+
 	private _finalizeBuiltInCompactionState(fromExtension: boolean): void {
+		this._cancelSpeculativeCompaction();
 		if (this._lastProviderRequestRef) {
 			this._lastProviderRequestRef.current = undefined;
 		}
@@ -3440,6 +3565,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
+		this._cancelSpeculativeCompaction();
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -3607,6 +3733,9 @@ export class AgentSession {
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
 			return await this._runAutoCompaction("threshold", false);
+		}
+		if (skipAbortedCheck && shouldPrecompact(contextTokens, contextWindow, settings)) {
+			this._maybeStartSpeculativeCompaction(branch, contextTokens);
 		}
 		return false;
 	}
@@ -3788,6 +3917,10 @@ export class AgentSession {
 	/** Apply in-memory runtime compaction overrides without mutating global or project settings files. */
 	setRuntimeCompactionConfig(patch: RuntimeCompactionOverrides | null): void {
 		this.settingsManager.setRuntimeCompactionOverrides(patch);
+		const effective = this.settingsManager.getCompactionSettings(this.model);
+		if (effective.strategy !== "fast" || effective.precompact === false) {
+			this._cancelSpeculativeCompaction();
+		}
 		if (this._lastProviderRequestRef && this.settingsManager.getCompactionStrategy() !== "fast") {
 			this._lastProviderRequestRef.current = undefined;
 		}
@@ -4230,6 +4363,7 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
+		this._cancelSpeculativeCompaction();
 		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
@@ -4690,8 +4824,9 @@ export class AgentSession {
 			}
 
 			// Update finalized context from the canonical session projection.
-			if (this._lastProviderRequestRef && this.sessionManager.getLeafId() !== oldLeafId) {
-				this._lastProviderRequestRef.current = undefined;
+			if (this.sessionManager.getLeafId() !== oldLeafId) {
+				this._cancelSpeculativeCompaction();
+				if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 			}
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();

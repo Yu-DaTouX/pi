@@ -48,6 +48,12 @@ const CompactionSettingsSchema = Type.Object({
 			description: "Append redacted compacted history to a sibling .history.txt file when using the fast strategy.",
 		}),
 	),
+	precompact: Type.Optional(
+		Type.Boolean({
+			description:
+				"Warm a prefix-cached summary in the background once context crosses 80% of the threshold when using the fast strategy.",
+		}),
+	),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',

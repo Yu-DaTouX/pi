@@ -128,6 +128,7 @@ export interface CompactionSettings {
 	strategy?: CompactionStrategy;
 	reinjectFiles?: boolean;
 	historySnapshot?: boolean;
+	precompact?: boolean;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
@@ -286,6 +287,22 @@ export function effectiveCompactionThreshold(contextWindow: number, settings: Co
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	return contextTokens > effectiveCompactionThreshold(contextWindow, settings);
+}
+
+/** Share of the effective compaction threshold at which speculative background pre-compaction starts. */
+export const PRECOMPACT_THRESHOLD_RATIO = 0.8;
+
+/**
+ * Check if speculative background pre-compaction should warm a prefix summary in the background.
+ * Active only for the fast strategy once context crosses 80% of the effective threshold without
+ * having crossed the compaction threshold itself.
+ */
+export function shouldPrecompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+	if (!settings.enabled || settings.strategy !== "fast" || settings.precompact === false) return false;
+	const threshold = effectiveCompactionThreshold(contextWindow, settings);
+	if (!(threshold > 0)) return false;
+	const preThreshold = Math.floor(threshold * PRECOMPACT_THRESHOLD_RATIO);
+	return contextTokens >= preThreshold && contextTokens <= threshold;
 }
 
 // ============================================================================
