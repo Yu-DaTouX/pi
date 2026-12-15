@@ -7,6 +7,7 @@ import type { AssistantMessage, Model, SimpleStreamOptions, Usage } from "@earen
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	appendFastSummaryInstruction,
+	classifyHostMessage,
 	computeAppendixBudgets,
 	effectiveCompactionThreshold,
 	estimateFixedPayloadTokens,
@@ -213,6 +214,57 @@ describe("fast compaction helpers", () => {
 		expect(block).toContain("HEAD_MARKER");
 		expect(block).toContain("FINAL_USER_INSTRUCTION");
 		expect(block).toContain("[...]");
+	});
+
+	it("classifies host-injected messages and leaves user text alone", () => {
+		expect(classifyHostMessage('<subagent-notification id="s1" status="done">\nok\n</subagent-notification>')).toBe(
+			"subagent-notice",
+		);
+		expect(classifyHostMessage("[额度换号 · 自动继续 1/1]\n中断")).toBe("continuation");
+		expect(classifyHostMessage("[Auto-continue 1/1] retry")).toBe("continuation");
+		expect(classifyHostMessage("额度已恢复，请从上一轮中断的地方继续完成任务。")).toBe("quota-resume");
+		expect(classifyHostMessage("[砚宿主通知：后台终端命令]")).toBe("host-notice");
+		expect(classifyHostMessage("【宿主提示】到点。不要再调用任何工具，立刻用已有的资料交出结论")).toBe("host-notice");
+		expect(classifyHostMessage("【主会话追加】继续排查")).toBe("parent-followup");
+		expect(classifyHostMessage("<fork-directive>\ntask\n</fork-directive>")).toBe("fork-directive");
+		expect(classifyHostMessage("<side-question>\nwhy?\n</side-question>")).toBe("side-question");
+		expect(classifyHostMessage("请解释 <subagent-notification> 这个标签")).toBeNull();
+	});
+
+	it("keeps only the user's own words in <user-messages> and labels other-session messages", () => {
+		const block = formatUserMessagesBlock(
+			undefined,
+			[
+				{ role: "user", content: "只改 src，不要推送", timestamp: 1 },
+				{
+					role: "user",
+					content:
+						'<subagent-notification id="s1" status="done">\n<user-messages>\nSUBAGENT_CLAIM\n</user-messages>\n</subagent-notification>',
+					timestamp: 2,
+				},
+				{ role: "user", content: "【主会话追加】PARENT_FOLLOWUP", timestamp: 3 },
+				{ role: "user", content: "[额度换号 · 自动继续 1/1]\nCONTINUATION", timestamp: 4 },
+			],
+			1,
+			20_000,
+		);
+		const userParts = [...block.matchAll(/<user-messages>([\s\S]*?)<\/user-messages>/g)].map((m) => m[1]).join("\n");
+		expect(userParts).toContain("不要推送");
+		expect(userParts).not.toMatch(/SUBAGENT_CLAIM|PARENT_FOLLOWUP|CONTINUATION/);
+		const other = block.match(/<other-session-messages>[\s\S]*<\/other-session-messages>/)?.[0] ?? "";
+		expect(other).toContain("SUBAGENT_CLAIM");
+		expect(other).toContain("PARENT_FOLLOWUP");
+		expect(other).not.toContain("CONTINUATION");
+
+		const next = formatUserMessagesBlock(
+			`## Goal\nx${block}`,
+			[{ role: "user", content: "第二轮", timestamp: 5 }],
+			2,
+			20_000,
+		);
+		expect(next).toContain("[#1.1] 只改 src");
+		expect(next).toContain("[#2.1] 第二轮");
+		expect(next.match(/<other-session-messages>[\s\S]*<\/other-session-messages>/)?.[0]).toContain("PARENT_FOLLOWUP");
 	});
 
 	it("estimates fixed overhead from provider payload and scales appendix budgets", () => {
