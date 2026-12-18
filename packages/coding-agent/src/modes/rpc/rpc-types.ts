@@ -117,6 +117,7 @@ export type RpcCommand =
 	| { id?: string; type: "new_session"; parentSession?: string }
 
 	// State
+	| { id?: string; type: "get_codex_ultrafast" }
 	| { id?: string; type: "get_state" }
 
 	// Model
@@ -258,6 +259,13 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
 
 	// State
+	| {
+			id?: string;
+			type: "response";
+			command: "get_codex_ultrafast";
+			success: true;
+			data: { modelId?: string; supported: boolean };
+	  }
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
 
 	// Model

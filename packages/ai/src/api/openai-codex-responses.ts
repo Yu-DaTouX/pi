@@ -288,6 +288,8 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			if (nextBody !== undefined) {
 				body = nextBody as RequestBody;
 			}
+			// Provider hooks may have selected a tier after building the original options.
+			if (body.service_tier !== undefined) options = { ...options, serviceTier: body.service_tier };
 			const websocketRequestId = codexSessionId || uuidv7();
 			// Codex expects an originator on every request; it is not attribution.
 			const identityHeaders = { originator: "pi", ...getIdentityHeaders(model, options?.identity) };
@@ -638,6 +640,12 @@ function getServiceTierCostMultiplier(
 	switch (serviceTier) {
 		case "flex":
 			return 0.5;
+		case "ultrafast":
+			// GPT-6.2 introductory API rates run through Feb 28, 2027 (Pacific).
+			return (model.id === "gpt-6.2-astra" || model.id === "gpt-6.2-sol") &&
+				Date.now() < Date.parse("2027-03-01T08:00:00Z")
+				? 3
+				: 6;
 		case "priority":
 			return model.id === "gpt-5.5" ? 2.5 : 2;
 		default:
@@ -664,7 +672,10 @@ function resolveCodexServiceTier(
 	responseServiceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
 	requestServiceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
 ): ResponseCreateParamsStreaming["service_tier"] | undefined {
-	if (responseServiceTier === "default" && (requestServiceTier === "flex" || requestServiceTier === "priority")) {
+	if (
+		responseServiceTier === "default" &&
+		(requestServiceTier === "flex" || requestServiceTier === "priority" || requestServiceTier === "ultrafast")
+	) {
 		return requestServiceTier;
 	}
 	return responseServiceTier ?? requestServiceTier;

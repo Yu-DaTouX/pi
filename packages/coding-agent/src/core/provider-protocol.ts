@@ -7,7 +7,7 @@ export type ThinkingDisplayMode = "summarized" | "updates";
 export interface ProviderProtocolConfig {
 	diagnostics?: boolean;
 	parallelToolCalls?: boolean;
-	fastMode?: boolean;
+	fastMode?: boolean | "ultrafast";
 	thinkingDisplay?: ThinkingDisplayMode;
 	nativeWebSearch?: boolean;
 	cacheRetentionPolicy?: CacheRetentionPolicy;
@@ -55,7 +55,7 @@ export function readEnvProviderProtocolConfig(env: NodeJS.ProcessEnv = process.e
 	if (diagnostics !== undefined) config.diagnostics = diagnostics;
 	const parallelToolCalls = parseEnvBool(env.PI_PROVIDER_PARALLEL_TOOL_CALLS);
 	if (parallelToolCalls !== undefined) config.parallelToolCalls = parallelToolCalls;
-	const fastMode = parseEnvBool(env.PI_PROVIDER_FAST_MODE);
+	const fastMode = env.PI_PROVIDER_FAST_MODE === "ultrafast" ? "ultrafast" : parseEnvBool(env.PI_PROVIDER_FAST_MODE);
 	if (fastMode !== undefined) config.fastMode = fastMode;
 	const thinkingDisplay = env.PI_PROVIDER_THINKING_DISPLAY?.trim();
 	if (thinkingDisplay === "updates" || thinkingDisplay === "summarized") {
@@ -85,11 +85,14 @@ export function fastModeSupported(model: Pick<Model<any>, "provider" | "api" | "
 	);
 }
 
-export function withFastServiceTier(payload: unknown): Record<string, unknown> | undefined {
+export function withFastServiceTier(
+	payload: unknown,
+	tier: "priority" | "ultrafast" = FAST_SERVICE_TIER,
+): Record<string, unknown> | undefined {
 	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
 	const record = payload as Record<string, unknown>;
-	if (record.service_tier === FAST_SERVICE_TIER) return undefined;
-	return { ...record, service_tier: FAST_SERVICE_TIER };
+	if (record.service_tier === tier) return undefined;
+	return { ...record, service_tier: tier };
 }
 
 export function isParallelRejection(message: AgentMessage | null | undefined): boolean {
@@ -629,7 +632,7 @@ export class ProviderProtocolController {
 		}
 	}
 
-	transformPayload(payload: unknown, model: Model<any> | undefined): unknown {
+	transformPayload(payload: unknown, model: Model<any> | undefined, ultrafastSupported = false): unknown {
 		let current = payload;
 
 		// 1. provider-diagnostics reset
@@ -701,7 +704,17 @@ export class ProviderProtocolController {
 		}
 
 		// 5. fast-mode
-		if (this.config.fastMode && model && fastModeSupported(model)) {
+		if (
+			this.config.fastMode === "ultrafast" &&
+			ultrafastSupported &&
+			model &&
+			fastModeSupported(model) &&
+			this.deps.isOAuth(model.provider) &&
+			(current as { model?: unknown } | null)?.model === model.id
+		) {
+			const next = withFastServiceTier(current, "ultrafast");
+			if (next) current = next;
+		} else if (this.config.fastMode === true && model && fastModeSupported(model)) {
 			const next = withFastServiceTier(current);
 			if (next) current = next;
 		}

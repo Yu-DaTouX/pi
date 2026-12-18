@@ -8,6 +8,7 @@ import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
+import { supportsCodexUltrafast } from "./codex-ultrafast.ts";
 import { type CapturedMessageMark, type CapturedProviderRequest, captureMessageMark } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
@@ -397,7 +398,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		payload,
 		requestModel,
 	) => {
-		const protocolPayload = providerProtocol.transformPayload(payload, requestModel);
+		const ultrafast =
+			providerProtocol.getConfig().fastMode === "ultrafast" &&
+			(await supportsCodexUltrafast(modelRuntime, requestModel));
+		const protocolPayload = providerProtocol.transformPayload(payload, requestModel, ultrafast);
 		const runner = extensionRunnerRef.current;
 		const finalPayload = runner?.hasHandlers("before_provider_request")
 			? await runner.emitBeforeProviderRequest(protocolPayload)

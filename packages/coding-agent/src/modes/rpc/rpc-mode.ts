@@ -15,6 +15,7 @@ import * as crypto from "node:crypto";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { supportsCodexUltrafast } from "../../core/codex-ultrafast.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -618,6 +619,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 			// State
 			// =================================================================
+
+			case "get_codex_ultrafast": {
+				const model = session.model;
+				const supported = await supportsCodexUltrafast(session.modelRuntime, model);
+				return success(id, "get_codex_ultrafast", { modelId: model?.id, supported });
+			}
 
 			case "get_state": {
 				const state: RpcSessionState = {

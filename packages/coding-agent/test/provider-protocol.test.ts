@@ -1,8 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, CacheRetention, Model, Usage } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { supportsCodexUltrafast, ultrafastModels } from "../src/core/codex-ultrafast.ts";
+import type { ModelRuntime } from "../src/core/model-runtime.ts";
 import {
 	ANTHROPIC_SEARCH_TOOL,
 	CODEX_SEARCH_TOOL,
@@ -119,6 +121,65 @@ describe("ProviderProtocolController", () => {
 		});
 		ctrl.setConfig({ fastMode: false });
 		expect(ctrl.transformPayload({ model: "gpt-6-sol" }, codexModel)).toEqual({ model: "gpt-6-sol" });
+	});
+
+	it("only requests Ultrafast for the matching OAuth model advertised by the account", async () => {
+		const model = makeModel({
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			id: "gpt-6.2-sol",
+			baseUrl: "https://chatgpt.com/backend-api",
+		});
+		const config = readEnvProviderProtocolConfig({ PI_PROVIDER_FAST_MODE: "ultrafast" });
+		const ctrl = new ProviderProtocolController(config, { isOAuth: () => true });
+		const body = { model: model.id };
+		expect(ctrl.transformPayload(body, model)).toEqual(body);
+		expect(ctrl.transformPayload({ model: "other" }, model, true)).toEqual({ model: "other" });
+		expect(
+			ultrafastModels({
+				models: [
+					{ slug: "older", additional_speed_tiers: ["ultrafast"] },
+					{ slug: "fast", service_tiers: [{ id: "fast" }] },
+				],
+			}),
+		).toEqual(new Set(["older"]));
+		let account = "first";
+		const runtime = {
+			isUsingOAuth: () => true,
+			getAuth: async () => ({
+				auth: {
+					apiKey: `test.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url")}.test`,
+				},
+			}),
+		} as unknown as ModelRuntime;
+		const fetchCatalog = vi.fn(async () =>
+			Response.json({
+				models: account === "first" ? [{ slug: model.id, service_tiers: [{ id: "ultrafast" }] }] : [],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchCatalog);
+		vi.stubEnv("PI_OFFLINE", undefined);
+		try {
+			expect(
+				await supportsCodexUltrafast(runtime, { ...model, baseUrl: "https://chatgpt.com.example.org/backend-api" }),
+			).toBe(false);
+			expect(
+				await supportsCodexUltrafast({ ...runtime, isUsingOAuth: () => false } as unknown as ModelRuntime, model),
+			).toBe(false);
+			expect(fetchCatalog).not.toHaveBeenCalled();
+			const supported = await supportsCodexUltrafast(runtime, model);
+			expect(ctrl.transformPayload(body, model, supported)).toEqual({ ...body, service_tier: "ultrafast" });
+			expect(await supportsCodexUltrafast(runtime, { ...model, id: "gpt-6.3-astra" })).toBe(false);
+			expect(fetchCatalog).toHaveBeenCalledTimes(1);
+			account = "second";
+			expect(await supportsCodexUltrafast(runtime, model)).toBe(false);
+			expect(fetchCatalog).toHaveBeenCalledTimes(2);
+			ctrl.setConfig({ fastMode: true });
+			expect(ctrl.transformPayload(body, model, true)).toEqual({ ...body, service_tier: "priority" });
+		} finally {
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("injects parallel_tool_calls and disables endpoint after rejection", () => {

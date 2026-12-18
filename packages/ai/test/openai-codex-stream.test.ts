@@ -1379,6 +1379,8 @@ describe("openai-codex streaming", () => {
 		["gpt-5.1-codex", "priority", 2],
 		["gpt-5.5", "flex", 0.5],
 		["gpt-5.5", "priority", 2.5],
+		["gpt-6-astra", "ultrafast", 6],
+		["gpt-6.2-sol", "ultrafast", Date.now() < Date.parse("2027-03-01T08:00:00Z") ? 3 : 6],
 	] as const)(
 		"uses the client-sent %s service tier for %s when Codex echoes default",
 		async (modelId, serviceTier, multiplier) => {
@@ -1463,7 +1465,9 @@ describe("openai-codex streaming", () => {
 
 			const result = await streamOpenAICodexResponses(model, context, {
 				apiKey: token,
-				serviceTier,
+				...(serviceTier === "ultrafast"
+					? { onPayload: (payload: unknown) => ({ ...(payload as object), service_tier: serviceTier }) }
+					: { serviceTier }),
 				transport: "sse",
 			}).result();
 
