@@ -1408,9 +1408,16 @@ export interface FinalizeSpeculativeCompactionOptions {
 	signal?: AbortSignal;
 }
 
-function isTurnStartMessage(message: AgentMessage | undefined): boolean {
+// A summary warmed between tool calls is anchored after a tool result, so the kept part starts with
+// the assistant message that answered it. Only a tool result cannot start it: its call would be summarized.
+function canStartKeptMessages(message: AgentMessage | undefined): boolean {
 	if (!message) return false;
-	return message.role === "user" || message.role === "bashExecution" || message.role === "custom";
+	return (
+		message.role === "user" ||
+		message.role === "bashExecution" ||
+		message.role === "custom" ||
+		message.role === "assistant"
+	);
 }
 
 function collectHistoryUpToAnchor(branchEntries: SessionEntry[]): {
@@ -1598,9 +1605,9 @@ export async function finalizeSpeculativeCompaction(
 	}
 	if (firstKeptProjIdx < 0) return null;
 
-	// Invariant: cut point must begin cleanly at a turn start so no orphaned toolResult exists.
+	// Invariant: the kept part must not start with a tool result whose call was summarized.
 	const firstKeptProj = projection.entries[firstKeptProjIdx];
-	if (!isTurnStartMessage(firstKeptProj.messages[0])) return null;
+	if (!canStartKeptMessages(firstKeptProj.messages[0])) return null;
 	const firstKeptEntryId = firstKeptProj.sourceEntry.id;
 
 	const keptMessages: AgentMessage[] = [];

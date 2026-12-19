@@ -931,7 +931,17 @@ export class AgentSession {
 		const projection = this.sessionManager.buildSessionProjection(branch);
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection, branch)) {
+		if (!model || isVirtualModel(model) || model.contextWindow <= 0) {
+			return { ...context, messages: projection.messages };
+		}
+		const settings = this.settingsManager.getCompactionSettings(model);
+		const tokens = estimateProjectedContextTokens(projection, branch).tokens;
+		if (!shouldCompact(tokens, model.contextWindow, settings)) {
+			// One run of tool calls can cross the whole warm-up band (a 272k window compacts at 244.8k and
+			// warms from 195.8k), so warm the summary between tool calls too, not only when a run ends.
+			if (shouldPrecompact(tokens, model.contextWindow, settings)) {
+				this._maybeStartSpeculativeCompaction(branch, tokens);
+			}
 			return { ...context, messages: projection.messages };
 		}
 		await this._runAutoCompaction("threshold", false);
