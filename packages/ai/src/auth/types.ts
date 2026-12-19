@@ -1,4 +1,4 @@
-import type { ProviderEnv, ProviderHeaders } from "../types.ts";
+import type { FetchFunction, ProviderEnv, ProviderHeaders } from "../types.ts";
 
 /**
  * Request auth for a single model request. If a value cannot be expressed as
@@ -215,6 +215,13 @@ export interface LoginOptions {
 	 * Codex originator. Defaults to pi's own name.
 	 */
 	agentName?: string;
+	/**
+	 * Fetch implementation for the HTTP requests a login makes (device codes, polling, token
+	 * exchange, follow-up account calls). Defaults to `globalThis.fetch`. Apps that run login in a
+	 * process whose global fetch does not follow their network setup pass their own, e.g. Electron's
+	 * `net.fetch`, which uses the system proxy that Node's fetch ignores. Refresh is not covered.
+	 */
+	fetch?: FetchFunction;
 }
 
 /**

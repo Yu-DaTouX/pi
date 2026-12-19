@@ -2,7 +2,8 @@
  * xAI OAuth device-code flow.
  */
 
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { FetchFunction } from "../../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
 
 const XAI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -61,10 +62,15 @@ function validateVerificationUri(raw: string): string {
 	return url.href;
 }
 
-async function postForm(url: string, fields: Record<string, string>, signal: AbortSignal): Promise<OAuthHttpResponse> {
+async function postForm(
+	url: string,
+	fields: Record<string, string>,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<OAuthHttpResponse> {
 	let response: Response;
 	try {
-		response = await fetch(url, {
+		response = await request(url, {
 			method: "POST",
 			headers: {
 				Accept: "application/json",
@@ -142,7 +148,7 @@ function credentialsFromTokenResponse(body: JsonObject, previousRefreshToken?: s
 	};
 }
 
-async function requestDeviceCode(signal: AbortSignal): Promise<XaiDeviceCode> {
+async function requestDeviceCode(signal: AbortSignal, request: FetchFunction): Promise<XaiDeviceCode> {
 	const response = await postForm(
 		XAI_DEVICE_CODE_URL,
 		{
@@ -151,6 +157,7 @@ async function requestDeviceCode(signal: AbortSignal): Promise<XaiDeviceCode> {
 			referrer: "pi",
 		},
 		signal,
+		request,
 	);
 	if (!response.ok) {
 		throw requestFailure("device authorization", response);
@@ -158,7 +165,11 @@ async function requestDeviceCode(signal: AbortSignal): Promise<XaiDeviceCode> {
 	return parseDeviceCode(response.body);
 }
 
-async function pollForTokens(device: XaiDeviceCode, signal: AbortSignal): Promise<OAuthCredential> {
+async function pollForTokens(
+	device: XaiDeviceCode,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
 	return pollOAuthDeviceCodeFlow<OAuthCredential>({
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: device.expiresInSeconds,
@@ -173,6 +184,7 @@ async function pollForTokens(device: XaiDeviceCode, signal: AbortSignal): Promis
 					device_code: device.deviceCode,
 				},
 				signal,
+				request,
 			);
 
 			if (response.ok) {
@@ -198,8 +210,9 @@ async function pollForTokens(device: XaiDeviceCode, signal: AbortSignal): Promis
 	});
 }
 
-async function loginXai(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
-	const device = await requestDeviceCode(interaction.signal);
+async function loginXai(interaction: ProviderAuthInteraction, options?: LoginOptions): Promise<OAuthCredential> {
+	const request = options?.fetch ?? fetch;
+	const device = await requestDeviceCode(interaction.signal, request);
 	interaction.notify({
 		type: "device_code",
 		userCode: device.userCode,
@@ -207,7 +220,7 @@ async function loginXai(interaction: ProviderAuthInteraction): Promise<OAuthCred
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: device.expiresInSeconds,
 	});
-	return pollForTokens(device, interaction.signal);
+	return pollForTokens(device, interaction.signal, request);
 }
 
 async function refreshXaiToken(refreshToken: string, signal: AbortSignal): Promise<OAuthCredential> {
@@ -219,6 +232,7 @@ async function refreshXaiToken(refreshToken: string, signal: AbortSignal): Promi
 			refresh_token: refreshToken,
 		},
 		signal,
+		fetch,
 	);
 	if (!response.ok) {
 		throw requestFailure("token refresh", response);

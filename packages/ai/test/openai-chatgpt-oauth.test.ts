@@ -108,6 +108,21 @@ describe("OpenAI ChatGPT OAuth", () => {
 		});
 	});
 
+	it("exchanges the code through LoginOptions.fetch", async () => {
+		vi.stubGlobal("fetch", async () => {
+			throw new Error("login used the global fetch");
+		});
+		const fetchMock = vi.fn(async (_input: unknown) => jsonResponse(tokenResponse()));
+
+		const credential = await openaiChatGPTOAuth.login(loginInteraction({ callbackClientId: "oaiapp_issued" }), {
+			getDeviceId: () => DEVICE_ID,
+			fetch: fetchMock,
+		});
+
+		expect(credential).toMatchObject({ access: "access-token", clientId: "oaiapp_issued" });
+		expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([TOKEN_URL]);
+	});
+
 	it("uses the app's agent name as the name hint", async () => {
 		let authorizeUrl: URL | undefined;
 		stubTokenEndpoint(tokenResponse());

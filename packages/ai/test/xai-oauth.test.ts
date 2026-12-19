@@ -155,6 +155,39 @@ describe("xAI OAuth device flow", () => {
 		});
 	});
 
+	it("sends the device-code and token requests through LoginOptions.fetch", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(async (input: unknown) =>
+			requestUrl(input) === "https://auth.x.ai/oauth2/device/code"
+				? jsonResponse(deviceCodeResponse())
+				: jsonResponse(tokenResponse()),
+		);
+
+		const loginPromise = xaiOAuth.login(
+			{
+				signal: neverAbortedSignal,
+				prompt: () => {
+					throw new Error("Unexpected prompt");
+				},
+				notify: () => {},
+			},
+			{ fetch: fetchMock },
+		);
+		await vi.advanceTimersByTimeAsync(5000);
+
+		expect(await loginPromise).toMatchObject({ access: "access-token", refresh: "refresh-token" });
+		expect(fetchMock.mock.calls.map(([input]) => requestUrl(input))).toEqual([
+			"https://auth.x.ai/oauth2/device/code",
+			"https://auth.x.ai/oauth2/token",
+		]);
+	});
+
 	it("falls back to the default poll interval when the response reports interval 0", async () => {
 		vi.useFakeTimers();
 		const startTime = new Date("2026-07-09T20:00:00Z");

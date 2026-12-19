@@ -118,6 +118,31 @@ describe("Kimi Code OAuth", () => {
 		expect(pollTimes).toEqual([startTime.getTime() + 5000, startTime.getTime() + 10000]);
 	});
 
+	it("sends the device authorization and token requests through LoginOptions.fetch", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(
+			async (input: unknown): Promise<Response> =>
+				getUrl(input) === `${OAUTH_HOST}/api/oauth/device_authorization`
+					? deviceAuthorizationResponse()
+					: jsonResponse({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 }),
+		);
+
+		const credentialPromise = kimiCodingOAuth.login(createInteraction([]), { fetch: fetchMock });
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(credentialPromise).resolves.toMatchObject({ access: "access-token" });
+		expect(fetchMock.mock.calls.map(([input]) => getUrl(input))).toEqual([
+			`${OAUTH_HOST}/api/oauth/device_authorization`,
+			`${OAUTH_HOST}/api/oauth/token`,
+		]);
+	});
+
 	it("fails when the device code expires", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal(

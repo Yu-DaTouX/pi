@@ -3,6 +3,7 @@ import { InMemoryCredentialStore } from "../src/auth/credential-store.ts";
 import { githubCopilotOAuth } from "../src/auth/oauth/github-copilot.ts";
 import { createModels } from "../src/models.ts";
 import { githubCopilotProvider } from "../src/providers/github-copilot.ts";
+import type { FetchFunction } from "../src/types.ts";
 
 const neverAbortedSignal = new AbortController().signal;
 
@@ -38,11 +39,8 @@ function requireModelId(models: readonly { id: string }[], index: number): strin
 	return model.id;
 }
 
-function stubGitHubCopilotLoginFetch(options: {
-	models: () => Response;
-	policy?: (modelId: string) => Response;
-}): void {
-	const fetchMock = vi.fn(async (input: string | URL | Request): Promise<Response> => {
+function gitHubCopilotLoginFetch(options: { models: () => Response; policy?: (modelId: string) => Response }) {
+	return vi.fn(async (input: string | URL | Request): Promise<Response> => {
 		const url = getUrl(input);
 		if (url.endsWith("/login/device/code")) {
 			return jsonResponse({
@@ -66,7 +64,13 @@ function stubGitHubCopilotLoginFetch(options: {
 		}
 		throw new Error(`Unexpected fetch URL: ${url}`);
 	});
-	vi.stubGlobal("fetch", fetchMock);
+}
+
+function stubGitHubCopilotLoginFetch(options: {
+	models: () => Response;
+	policy?: (modelId: string) => Response;
+}): void {
+	vi.stubGlobal("fetch", gitHubCopilotLoginFetch(options));
 }
 
 function loginGitHubCopilotForTest(options: {
@@ -79,21 +83,25 @@ function loginGitHubCopilotForTest(options: {
 	onPrompt(prompt: { message: string; placeholder?: string; allowEmpty?: boolean }): Promise<string>;
 	onProgress?(message: string): void;
 	signal?: AbortSignal;
+	fetch?: FetchFunction;
 }) {
-	return githubCopilotOAuth.login({
-		signal: options.signal ?? neverAbortedSignal,
-		prompt: (prompt) => {
-			if (prompt.type !== "text") throw new Error(`Unexpected prompt: ${prompt.type}`);
-			return options.onPrompt({ message: prompt.message, placeholder: prompt.placeholder, allowEmpty: true });
+	return githubCopilotOAuth.login(
+		{
+			signal: options.signal ?? neverAbortedSignal,
+			prompt: (prompt) => {
+				if (prompt.type !== "text") throw new Error(`Unexpected prompt: ${prompt.type}`);
+				return options.onPrompt({ message: prompt.message, placeholder: prompt.placeholder, allowEmpty: true });
+			},
+			notify: (event) => {
+				if (event.type === "device_code") {
+					const { type: _, ...info } = event;
+					options.onDeviceCode(info);
+				}
+				if (event.type === "progress") options.onProgress?.(event.message);
+			},
 		},
-		notify: (event) => {
-			if (event.type === "device_code") {
-				const { type: _, ...info } = event;
-				options.onDeviceCode(info);
-			}
-			if (event.type === "progress") options.onProgress?.(event.message);
-		},
-	});
+		{ fetch: options.fetch },
+	);
 }
 
 async function refreshGitHubCopilotModelsForTest(
@@ -416,6 +424,48 @@ describe("GitHub Copilot OAuth device flow", () => {
 
 		expect(catalogRequestCount).toBe(1);
 		expect(policyModelIds).toEqual([unconfiguredModelId]);
+	});
+
+	it("sends every login request through LoginOptions.fetch", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const modelId = requireModelId(githubCopilotProvider().getModels(), 0);
+		const fetchMock = gitHubCopilotLoginFetch({
+			models: () =>
+				jsonResponse({
+					data: [
+						{
+							id: modelId,
+							model_picker_enabled: true,
+							policy: { state: "unconfigured" },
+							capabilities: { supports: { tool_calls: true } },
+						},
+					],
+				}),
+			policy: () => new Response("", { status: 200 }),
+		});
+
+		const loginPromise = loginGitHubCopilotForTest({
+			onDeviceCode: () => {},
+			onPrompt: async () => "",
+			fetch: fetchMock,
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		const credentials = await loginPromise;
+
+		expect(credentials.availableModelIds).toEqual([modelId]);
+		expect(fetchMock.mock.calls.map(([input]) => new URL(getUrl(input)).pathname)).toEqual([
+			"/login/device/code",
+			"/login/oauth/access_token",
+			"/copilot_internal/v2/token",
+			"/models",
+			`/models/${modelId}/policy`,
+		]);
 	});
 
 	it("retries a throttled policy update after Retry-After", async () => {

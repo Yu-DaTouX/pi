@@ -7,6 +7,7 @@
 
 import { randomBytes } from "node:crypto";
 import { createServer, type Server, type ServerResponse } from "node:http";
+import type { FetchFunction } from "../../types.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "../../utils/oauth-page.ts";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
@@ -131,8 +132,12 @@ function startCallbackServer(expectedState: string): Promise<CallbackServer> {
 	});
 }
 
-async function requestToken(body: URLSearchParams, signal: AbortSignal): Promise<TokenResponse> {
-	const response = await fetch(TOKEN_URL, {
+async function requestToken(
+	body: URLSearchParams,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<TokenResponse> {
+	const response = await request(TOKEN_URL, {
 		method: "POST",
 		headers: {
 			accept: "application/json",
@@ -185,6 +190,7 @@ async function exchangeAuthorizationCode(
 	verifier: string,
 	clientId: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	const token = await requestToken(
 		new URLSearchParams({
@@ -196,6 +202,7 @@ async function exchangeAuthorizationCode(
 			resource: RESOURCE,
 		}),
 		signal,
+		request,
 	);
 	// Pi does not use the ID token to identify the user or read profile data.
 	// Keep the presence check as part of the token-response contract.
@@ -218,6 +225,7 @@ async function refreshAccessToken(credential: OAuthCredential, signal: AbortSign
 			resource: RESOURCE,
 		}),
 		signal,
+		fetch,
 	);
 	return credentialFromTokenResponse(token, clientId);
 }
@@ -281,7 +289,13 @@ async function loginOpenAIChatGPT(
 	try {
 		const result = await Promise.race([callback.result, manualCode]);
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return await exchangeAuthorizationCode(result.code, verifier, result.clientId, interaction.signal);
+		return await exchangeAuthorizationCode(
+			result.code,
+			verifier,
+			result.clientId,
+			interaction.signal,
+			options?.fetch ?? fetch,
+		);
 	} catch (error) {
 		if (interaction.signal.aborted) throw new Error("Login cancelled");
 		throw error;

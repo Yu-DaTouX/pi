@@ -8,7 +8,8 @@
  * loaded OAuth flow modules, never from browser-facing entry points.
  */
 
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { FetchFunction } from "../../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
 import { generatePKCE } from "./pkce.ts";
 
@@ -102,8 +103,9 @@ async function postToken(
 	params: Record<string, string>,
 	dpop: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<{ status: number; body: TokenResponse; nonce: string | undefined; serverTime: number | undefined }> {
-	const response = await fetch(TOKEN_URL, {
+	const response = await request(TOKEN_URL, {
 		method: "POST",
 		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", DPoP: dpop },
 		body: new URLSearchParams({ ...params, client_id: client.clientId, client_secret: client.clientSecret }),
@@ -148,13 +150,17 @@ function checkIdToken(idToken: string | undefined, nonce: string, clientId: stri
 	}
 }
 
-async function login(client: GoogleAiUltraClient, interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function login(
+	client: GoogleAiUltraClient,
+	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
 	const state = randomToken(32);
 	const nonce = randomToken(32);
 	const dpopKey = await createDpopKey();
 	const finish = (code: string): Promise<OAuthCredential> =>
-		finishSignIn(client, code, { verifier, nonce, dpopKey, redirectUri: callback.redirectUri }, interaction);
+		finishSignIn(client, code, { verifier, nonce, dpopKey, redirectUri: callback.redirectUri }, interaction, request);
 
 	// Loopback only, on a free port: Desktop app clients accept any port, and 0.0.0.0 is not allowed.
 	const callback = await startOAuthCallbackServer({
@@ -218,6 +224,7 @@ async function finishSignIn(
 	code: string,
 	session: { verifier: string; nonce: string; dpopKey: EcPrivateJwk; redirectUri: string },
 	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	interaction.notify({ type: "progress", message: "Finishing sign-in..." });
 	// The code-exchange proof uses the code's hash as jti; a random jti fails and burns the single-use code.
@@ -233,6 +240,7 @@ async function finishSignIn(
 		},
 		await createDpopProof(session.dpopKey, { jti }),
 		interaction.signal,
+		request,
 	);
 	if (status !== 200 || !body.access_token || !body.refresh_token) {
 		throw describeTokenError("Google sign-in failed", status, body);
@@ -302,7 +310,7 @@ async function postRefresh(
 	signal: AbortSignal,
 ) {
 	const proof = await createDpopProof(dpopKey, { jti: randomToken(24), ...claims });
-	return postToken(client, { grant_type: "refresh_token", refresh_token: refreshToken }, proof, signal);
+	return postToken(client, { grant_type: "refresh_token", refresh_token: refreshToken }, proof, signal, fetch);
 }
 
 /**
@@ -320,7 +328,7 @@ export function createGoogleAiUltraOAuth(client: GoogleAiUltraClient): OAuthAuth
 		isSubscription: true,
 		loginLabel: "Sign in with Google (AI Ultra)",
 		signedInLabel: "Google AI Ultra plan connected",
-		login: (interaction) => login(client, interaction),
+		login: (interaction, options?: LoginOptions) => login(client, interaction, options?.fetch ?? fetch),
 		refresh: (credential, signal) => refresh(client, credential, signal),
 		async toAuth(credential) {
 			return { headers: { Authorization: `Bearer ${credential.access}` } };

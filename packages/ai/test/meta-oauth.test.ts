@@ -102,6 +102,40 @@ describe("Meta OAuth", () => {
 		});
 	});
 
+	it("sends every login request through LoginOptions.fetch", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(async (input: unknown): Promise<Response> => {
+			const url = getUrl(input);
+			if (url === DEVICE_AUTHORIZATION_URL) {
+				return jsonResponse({
+					device_code: "device-code-123",
+					user_code: "ABCD-1234",
+					verification_uri: "https://auth.meta.com/oauth/device/",
+					interval: 5,
+					expires_in: 600,
+				});
+			}
+			if (url === DEVICE_TOKEN_URL) return jsonResponse({ access_token: "identity-token" });
+			return jsonResponse({ api_key: "LLM|minted-key" });
+		});
+
+		const credentialPromise = metaOAuth.login(createInteraction([]), { fetch: fetchMock });
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(credentialPromise).resolves.toMatchObject({ access: "LLM|minted-key" });
+		expect(fetchMock.mock.calls.map(([input]) => getUrl(input))).toEqual([
+			DEVICE_AUTHORIZATION_URL,
+			DEVICE_TOKEN_URL,
+			MINT_URL,
+		]);
+	});
+
 	it("re-mints the API key from the stored identity token on refresh", async () => {
 		vi.useFakeTimers();
 		const now = new Date("2026-09-03T12:00:00Z");

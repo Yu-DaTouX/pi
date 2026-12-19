@@ -238,6 +238,24 @@ describe.sequential("OpenRouter OAuth", () => {
 		expect(exchangeBody).toMatchObject({ code: "manual-code" });
 	});
 
+	it("exchanges the code through LoginOptions.fetch", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(async (_input: unknown) => jsonResponse({ key: "sk-or-injected" }));
+
+		const credential = await openRouterOAuth.login(
+			{ signal: neverAbortedSignal, prompt: async () => "manual-code", notify: () => {} },
+			{ fetch: fetchMock },
+		);
+
+		expect(credential).toMatchObject({ access: "sk-or-injected" });
+		expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([TOKEN_URL]);
+	});
+
 	it("fails login when the manual prompt is cancelled", async () => {
 		const fetchMock = vi.fn(async () => jsonResponse({ key: "sk-or-unexpected" }));
 		vi.stubGlobal("fetch", fetchMock);
