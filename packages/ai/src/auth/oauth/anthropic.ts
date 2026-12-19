@@ -5,6 +5,7 @@
  * It is only intended for CLI use, not browser environments.
  */
 
+import type { FetchFunction } from "../../types.ts";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
@@ -73,8 +74,13 @@ function formatErrorDetails(error: unknown): string {
 	return String(error);
 }
 
-async function postJson(url: string, body: Record<string, string | number>, signal: AbortSignal): Promise<string> {
-	const response = await fetch(url, {
+async function postJson(
+	url: string,
+	body: Record<string, string | number>,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<string> {
+	const response = await request(url, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -99,6 +105,7 @@ async function exchangeAuthorizationCode(
 	verifier: string,
 	redirectUri: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
@@ -113,6 +120,7 @@ async function exchangeAuthorizationCode(
 				code_verifier: verifier,
 			},
 			signal,
+			request,
 		);
 	} catch (error) {
 		throw new Error(
@@ -137,7 +145,7 @@ async function exchangeAuthorizationCode(
 	};
 }
 
-async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginAnthropic(interaction: ProviderAuthInteraction, request: FetchFunction): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
 	const startCallbackServer = (port: number) =>
 		startOAuthCallbackServer({
@@ -191,13 +199,16 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 
 		if (!code) throw new Error("Missing authorization code");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return await exchangeAuthorizationCode(code, state, verifier, redirectUri, interaction.signal);
+		return await exchangeAuthorizationCode(code, state, verifier, redirectUri, interaction.signal, request);
 	} finally {
 		callback?.close();
 	}
 }
 
-async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginAnthropicCopyCode(
+	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
 	const authParams = new URLSearchParams({
 		code: "true",
@@ -231,6 +242,7 @@ async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Pro
 		verifier,
 		COPY_CODE_REDIRECT_URI,
 		interaction.signal,
+		request,
 	);
 }
 
@@ -248,6 +260,7 @@ async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal):
 				refresh_token: refreshToken,
 			},
 			signal,
+			fetch,
 		);
 	} catch (error) {
 		throw new Error(`Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatErrorDetails(error)}`);
@@ -279,7 +292,8 @@ export const anthropicOAuth: OAuthAuth = {
 	name: "Anthropic (Claude Pro/Max)",
 	isSubscription: true,
 
-	async login(interaction) {
+	async login(interaction, options) {
+		const request = options?.fetch ?? fetch;
 		const method = await interaction.prompt({
 			type: "select",
 			message: "Select Anthropic login method:",
@@ -290,13 +304,13 @@ export const anthropicOAuth: OAuthAuth = {
 		});
 
 		if (method === ANTHROPIC_COPY_CODE_LOGIN_METHOD) {
-			return loginAnthropicCopyCode(interaction);
+			return loginAnthropicCopyCode(interaction, request);
 		}
 		if (method !== ANTHROPIC_BROWSER_LOGIN_METHOD) {
 			throw new Error(`Unknown Anthropic login method: ${method}`);
 		}
 
-		return loginAnthropic(interaction);
+		return loginAnthropic(interaction, request);
 	},
 
 	refresh: (credential, signal) => refreshAnthropicToken(credential.refresh, signal),

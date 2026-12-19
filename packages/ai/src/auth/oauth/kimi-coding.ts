@@ -6,9 +6,10 @@
  * https://api.kimi.com/coding as an `Authorization: Bearer` header.
  */
 
+import type { FetchFunction } from "../../types.ts";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import { sleep } from "../../utils/sleep.ts";
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
 import { trustedHttpUrl } from "./trusted-url.ts";
 
@@ -56,8 +57,12 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 	}
 }
 
-async function startDeviceAuthorization(oauthHost: string, signal: AbortSignal): Promise<DeviceAuthorization> {
-	const response = await fetch(`${oauthHost}/api/oauth/device_authorization`, {
+async function startDeviceAuthorization(
+	oauthHost: string,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<DeviceAuthorization> {
+	const response = await request(`${oauthHost}/api/oauth/device_authorization`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/x-www-form-urlencoded",
@@ -125,6 +130,7 @@ async function pollForToken(
 	oauthHost: string,
 	device: DeviceAuthorization,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<TokenResponse> {
 	return pollOAuthDeviceCodeFlow<TokenResponse>({
 		intervalSeconds: device.intervalSeconds,
@@ -132,7 +138,7 @@ async function pollForToken(
 		waitBeforeFirstPoll: true,
 		signal,
 		poll: async () => {
-			const response = await fetch(`${oauthHost}/api/oauth/token`, {
+			const response = await request(`${oauthHost}/api/oauth/token`, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/x-www-form-urlencoded",
@@ -246,9 +252,10 @@ async function refreshToken(oauthHost: string, refreshTokenValue: string, signal
 	throw lastError ?? new Error("Kimi Code token refresh failed");
 }
 
-async function loginKimiCoding(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginKimiCoding(interaction: ProviderAuthInteraction, options?: LoginOptions): Promise<OAuthCredential> {
+	const request = options?.fetch ?? fetch;
 	const oauthHost = getOauthHost();
-	const device = await startDeviceAuthorization(oauthHost, interaction.signal);
+	const device = await startDeviceAuthorization(oauthHost, interaction.signal, request);
 	interaction.notify({
 		type: "device_code",
 		userCode: device.userCode,
@@ -256,7 +263,7 @@ async function loginKimiCoding(interaction: ProviderAuthInteraction): Promise<OA
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: device.expiresInSeconds,
 	});
-	const token = await pollForToken(oauthHost, device, interaction.signal);
+	const token = await pollForToken(oauthHost, device, interaction.signal, request);
 	return { type: "oauth", access: token.access, refresh: token.refresh, expires: token.expires };
 }
 

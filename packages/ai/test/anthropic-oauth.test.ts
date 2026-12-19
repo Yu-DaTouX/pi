@@ -130,6 +130,34 @@ describe.sequential("Anthropic OAuth", () => {
 		]);
 	});
 
+	it("exchanges the code through LoginOptions.fetch", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(async (_input: unknown) =>
+			jsonResponse({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 }),
+		);
+
+		for (const method of ["copy_code", "browser"]) {
+			const credentials = await anthropicOAuth.login(
+				{
+					signal: neverAbortedSignal,
+					notify: () => {},
+					prompt: async (prompt) => (prompt.type === "select" ? method : "pasted-code"),
+				},
+				{ fetch: fetchMock },
+			);
+			expect(credentials.access).toBe("access-token");
+		}
+		expect(fetchMock.mock.calls.map(([input]) => getUrl(input))).toEqual([
+			"https://platform.claude.com/v1/oauth/token",
+			"https://platform.claude.com/v1/oauth/token",
+		]);
+	});
+
 	it("cancels when Anthropic login method selection is cancelled", async () => {
 		await expect(
 			anthropicOAuth.login({

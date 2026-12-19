@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGoogleAiUltraOAuth } from "../src/auth/oauth/google-ai-ultra.ts";
-import type { OAuthCredential } from "../src/auth/types.ts";
+import type { LoginOptions, OAuthCredential } from "../src/auth/types.ts";
 
 const signal = new AbortController().signal;
 const googleAiUltraOAuth = createGoogleAiUltraOAuth({ clientId: "app-client", clientSecret: "app-secret" });
@@ -24,18 +24,21 @@ function tokenError(error: string, headers: Record<string, string>): Response {
 const TOKENS = JSON.stringify({ access_token: "new", expires_in: 3599 });
 
 /** Run `login` with the user pasting a URL built from the sign-in link's `state`. */
-async function loginWithPastedUrl(buildUrl: (redirectUri: string, state: string) => string) {
+async function loginWithPastedUrl(buildUrl: (redirectUri: string, state: string) => string, options?: LoginOptions) {
 	let authUrl = "";
-	return googleAiUltraOAuth.login({
-		signal,
-		notify: (event) => {
-			if (event.type === "auth_url") authUrl = event.url;
+	return googleAiUltraOAuth.login(
+		{
+			signal,
+			notify: (event) => {
+				if (event.type === "auth_url") authUrl = event.url;
+			},
+			prompt: async () => {
+				const params = new URL(authUrl).searchParams;
+				return buildUrl(params.get("redirect_uri")!, params.get("state")!);
+			},
 		},
-		prompt: async () => {
-			const params = new URL(authUrl).searchParams;
-			return buildUrl(params.get("redirect_uri")!, params.get("state")!);
-		},
-	});
+		options,
+	);
 }
 
 describe("Google AI Ultra plan sign-in with a pasted URL", () => {
@@ -69,6 +72,18 @@ describe("Google AI Ultra plan sign-in with a pasted URL", () => {
 		expect(sent.get("code")).toBe("4/0Aabc");
 		expect(sent.get("client_id")).toBe("app-client");
 		expect(sent.get("client_secret")).toBe("app-secret");
+	});
+
+	it("exchanges the code through LoginOptions.fetch", async () => {
+		vi.stubGlobal("fetch", async () => {
+			throw new Error("login used the global fetch");
+		});
+		const fetchMock = vi.fn(async () => tokenError("invalid_grant", {}));
+
+		await expect(
+			loginWithPastedUrl((redirectUri, state) => `${redirectUri}?state=${state}&code=abc`, { fetch: fetchMock }),
+		).rejects.toThrow("Google sign-in failed: 400 invalid_grant");
+		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 });
 

@@ -10,6 +10,7 @@
  */
 
 import { normalizeRadiusGatewayUrl } from "../../providers/radius-config.ts";
+import type { FetchFunction } from "../../types.ts";
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer } from "./callback-server.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
@@ -39,8 +40,12 @@ type DeviceAuthorizationResponse = {
 	interval?: number;
 };
 
-async function loadRadiusOAuthDiscovery(gateway: string, signal: AbortSignal): Promise<RadiusOAuthDiscovery> {
-	const response = await fetch(new URL("/v1/oauth", gateway), {
+async function loadRadiusOAuthDiscovery(
+	gateway: string,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<RadiusOAuthDiscovery> {
+	const response = await request(new URL("/v1/oauth", gateway), {
 		headers: { accept: "application/json" },
 		signal,
 	});
@@ -97,10 +102,11 @@ async function requestOAuthToken(
 	gateway: string,
 	body: URLSearchParams,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	let response: Response;
 	try {
-		response = await fetch(new URL("/v1/oauth/token", gateway), {
+		response = await request(new URL("/v1/oauth/token", gateway), {
 			method: "POST",
 			headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
 			body,
@@ -137,6 +143,7 @@ async function loginWithBrowser(
 	gateway: string,
 	authorizationEndpoint: string,
 	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
 	const state = crypto.randomUUID();
@@ -169,6 +176,7 @@ async function loginWithBrowser(
 					code_verifier: verifier,
 				}),
 				interaction.signal,
+				request,
 			),
 		signal: interaction.signal,
 	});
@@ -188,10 +196,14 @@ async function loginWithBrowser(
 	}
 }
 
-async function requestDeviceAuthorization(gateway: string, signal: AbortSignal): Promise<DeviceAuthorizationResponse> {
+async function requestDeviceAuthorization(
+	gateway: string,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<DeviceAuthorizationResponse> {
 	let response: Response;
 	try {
-		response = await fetch(new URL("/v1/oauth/device", gateway), {
+		response = await request(new URL("/v1/oauth/device", gateway), {
 			method: "POST",
 			headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({ client_id: OAUTH_CLIENT_ID, scope: OAUTH_SCOPE }),
@@ -226,8 +238,12 @@ async function requestDeviceAuthorization(gateway: string, signal: AbortSignal):
 	};
 }
 
-async function loginWithDeviceCode(gateway: string, interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
-	const device = await requestDeviceAuthorization(gateway, interaction.signal);
+async function loginWithDeviceCode(
+	gateway: string,
+	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
+	const device = await requestDeviceAuthorization(gateway, interaction.signal, request);
 	interaction.notify({
 		type: "device_code",
 		userCode: device.user_code,
@@ -250,6 +266,7 @@ async function loginWithDeviceCode(gateway: string, interaction: ProviderAuthInt
 						device_code: device.device_code,
 					}),
 					interaction.signal,
+					request,
 				);
 				return { status: "complete", value: credentials };
 			} catch (error) {
@@ -284,7 +301,8 @@ export function createRadiusOAuth(options: RadiusOAuthOptions): OAuthAuth {
 	return {
 		name: options.name,
 
-		async login(interaction): Promise<OAuthCredential> {
+		async login(interaction, loginOptions): Promise<OAuthCredential> {
+			const request = loginOptions?.fetch ?? fetch;
 			const loginMethod = await interaction.prompt({
 				type: "select",
 				message: `Sign in to ${options.name}:`,
@@ -298,11 +316,11 @@ export function createRadiusOAuth(options: RadiusOAuthOptions): OAuthAuth {
 			});
 
 			if (loginMethod === LOGIN_METHOD_DEVICE_CODE) {
-				return loginWithDeviceCode(gateway, interaction);
+				return loginWithDeviceCode(gateway, interaction, request);
 			}
 			if (loginMethod === LOGIN_METHOD_BROWSER) {
-				const discovery = await loadRadiusOAuthDiscovery(gateway, interaction.signal);
-				return loginWithBrowser(gateway, discovery.authorizationEndpoint, interaction);
+				const discovery = await loadRadiusOAuthDiscovery(gateway, interaction.signal, request);
+				return loginWithBrowser(gateway, discovery.authorizationEndpoint, interaction, request);
 			}
 			throw new Error(`Unknown ${options.name} sign-in method: ${loginMethod}`);
 		},
@@ -316,6 +334,7 @@ export function createRadiusOAuth(options: RadiusOAuthOptions): OAuthAuth {
 					refresh_token: credential.refresh,
 				}),
 				signal,
+				fetch,
 			);
 			return refreshed;
 		},

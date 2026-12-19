@@ -11,8 +11,9 @@
  * It is only intended for CLI use, not browser environments.
  */
 
+import type { FetchFunction } from "../../types.ts";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
 import { generatePKCE } from "./pkce.ts";
 
@@ -59,6 +60,7 @@ async function exchangeAuthorizationCode(
 	code: string,
 	verifier: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	if (signal.aborted) throw new Error("Login cancelled");
 	const controller = new AbortController();
@@ -72,7 +74,7 @@ async function exchangeAuthorizationCode(
 	let response: Response;
 	let body: JsonObject = {};
 	try {
-		response = await fetch(TOKEN_URL, {
+		response = await request(TOKEN_URL, {
 			method: "POST",
 			headers: { accept: "application/json", "content-type": "application/json" },
 			body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: "S256" }),
@@ -110,7 +112,8 @@ async function exchangeAuthorizationCode(
 	};
 }
 
-async function loginOpenRouter(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginOpenRouter(interaction: ProviderAuthInteraction, options?: LoginOptions): Promise<OAuthCredential> {
+	const request = options?.fetch ?? fetch;
 	const { verifier, challenge } = await generatePKCE();
 	// OpenRouter sends no `state`; the random path keeps stray requests from completing the sign-in.
 	const callback = await startOAuthCallbackServer({
@@ -118,7 +121,7 @@ async function loginOpenRouter(interaction: ProviderAuthInteraction): Promise<OA
 		host: getCallbackHost(),
 		port: 0,
 		path: `/oauth/callback/${crypto.randomUUID()}`,
-		complete: (code) => exchangeAuthorizationCode(code, verifier, interaction.signal),
+		complete: (code) => exchangeAuthorizationCode(code, verifier, interaction.signal, request),
 		signal: interaction.signal,
 		timeoutMs: LOGIN_TIMEOUT_MS,
 	});
@@ -150,7 +153,7 @@ async function loginOpenRouter(interaction: ProviderAuthInteraction): Promise<OA
 		const code = parseAuthorizationInput(result.input);
 		if (!code) throw new Error("Missing authorization code");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for an API key..." });
-		return await exchangeAuthorizationCode(code, verifier, interaction.signal);
+		return await exchangeAuthorizationCode(code, verifier, interaction.signal, request);
 	} finally {
 		callback.close();
 	}

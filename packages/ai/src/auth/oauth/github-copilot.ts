@@ -3,8 +3,9 @@
  */
 
 import { GITHUB_COPILOT_MODELS } from "../../providers/github-copilot.models.ts";
+import type { FetchFunction } from "../../types.ts";
 import { sleep } from "../../utils/sleep.ts";
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
 import { trustedHttpUrl } from "./trusted-url.ts";
 
@@ -143,6 +144,7 @@ async function fetchWithRateLimitRetry(
 	init: RequestInit,
 	signal: AbortSignal,
 	retryPolicy: { maxRetries: number; maxElapsedMs: number },
+	request: FetchFunction,
 ): Promise<Response> {
 	const retryBudgetSignal =
 		retryPolicy.maxRetries > 0 && retryPolicy.maxElapsedMs > 0
@@ -151,7 +153,7 @@ async function fetchWithRateLimitRetry(
 	const requestSignal = retryBudgetSignal ? AbortSignal.any([signal, retryBudgetSignal]) : signal;
 	const retryDeadline = retryBudgetSignal ? Date.now() + retryPolicy.maxElapsedMs : undefined;
 	for (let retry = 0; ; retry++) {
-		const response = await fetch(url, {
+		const response = await request(url, {
 			...init,
 			signal: AbortSignal.any([requestSignal, AbortSignal.timeout(5000)]),
 		});
@@ -176,6 +178,7 @@ async function fetchGitHubCopilotModels(
 	enterpriseDomain: string | undefined,
 	signal: AbortSignal,
 	retryPolicy: { maxRetries: number; maxElapsedMs: number },
+	request: FetchFunction,
 ) {
 	const baseUrl = getGitHubCopilotBaseUrl(copilotToken, enterpriseDomain);
 	// Some Individual accounts return false for every picker flag despite explicit enabled policies.
@@ -193,6 +196,7 @@ async function fetchGitHubCopilotModels(
 		},
 		signal,
 		retryPolicy,
+		request,
 	);
 	if (!response.ok) {
 		throw new Error(`${response.status} ${response.statusText}: ${await response.text()}`);
@@ -200,8 +204,8 @@ async function fetchGitHubCopilotModels(
 	return parseGitHubCopilotModelCatalog(await response.json(), allowPolicyFallback);
 }
 
-async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
-	const response = await fetch(url, init);
+async function fetchJson(url: string, init: RequestInit, request: FetchFunction): Promise<unknown> {
+	const response = await request(url, init);
 	if (!response.ok) {
 		const text = await response.text();
 		throw new Error(`${response.status} ${response.statusText}: ${text}`);
@@ -209,21 +213,29 @@ async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
 	return response.json();
 }
 
-async function startDeviceFlow(domain: string, signal: AbortSignal): Promise<DeviceCodeResponse> {
+async function startDeviceFlow(
+	domain: string,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<DeviceCodeResponse> {
 	const urls = getUrls(domain);
-	const data = await fetchJson(urls.deviceCodeUrl, {
-		method: "POST",
-		headers: {
-			Accept: "application/json",
-			"Content-Type": "application/x-www-form-urlencoded",
-			"User-Agent": "GitHubCopilotChat/0.35.0",
+	const data = await fetchJson(
+		urls.deviceCodeUrl,
+		{
+			method: "POST",
+			headers: {
+				Accept: "application/json",
+				"Content-Type": "application/x-www-form-urlencoded",
+				"User-Agent": "GitHubCopilotChat/0.35.0",
+			},
+			body: new URLSearchParams({
+				client_id: CLIENT_ID,
+				scope: "read:user",
+			}),
+			signal,
 		},
-		body: new URLSearchParams({
-			client_id: CLIENT_ID,
-			scope: "read:user",
-		}),
-		signal,
-	});
+		request,
+	);
 
 	if (!data || typeof data !== "object") {
 		throw new Error("Invalid device code response");
@@ -263,6 +275,7 @@ async function pollForGitHubAccessToken(
 	domain: string,
 	device: DeviceCodeResponse,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<string> {
 	const urls = getUrls(domain);
 	return pollOAuthDeviceCodeFlow<string>({
@@ -271,20 +284,24 @@ async function pollForGitHubAccessToken(
 		waitBeforeFirstPoll: true,
 		signal,
 		poll: async () => {
-			const raw = await fetchJson(urls.accessTokenUrl, {
-				method: "POST",
-				headers: {
-					Accept: "application/json",
-					"Content-Type": "application/x-www-form-urlencoded",
-					"User-Agent": "GitHubCopilotChat/0.35.0",
+			const raw = await fetchJson(
+				urls.accessTokenUrl,
+				{
+					method: "POST",
+					headers: {
+						Accept: "application/json",
+						"Content-Type": "application/x-www-form-urlencoded",
+						"User-Agent": "GitHubCopilotChat/0.35.0",
+					},
+					body: new URLSearchParams({
+						client_id: CLIENT_ID,
+						device_code: device.device_code,
+						grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+					}),
+					signal,
 				},
-				body: new URLSearchParams({
-					client_id: CLIENT_ID,
-					device_code: device.device_code,
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-				}),
-				signal,
-			});
+				request,
+			);
 
 			if (raw && typeof raw === "object" && typeof (raw as DeviceTokenSuccessResponse).access_token === "string") {
 				return { status: "complete", value: (raw as DeviceTokenSuccessResponse).access_token };
@@ -313,18 +330,23 @@ async function refreshGitHubCopilotAccessToken(
 	refreshToken: string,
 	enterpriseDomain: string | undefined,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
 	const domain = enterpriseDomain || "github.com";
 	const urls = getUrls(domain);
 
-	const raw = await fetchJson(urls.copilotTokenUrl, {
-		headers: {
-			Accept: "application/json",
-			Authorization: `Bearer ${refreshToken}`,
-			...COPILOT_HEADERS,
+	const raw = await fetchJson(
+		urls.copilotTokenUrl,
+		{
+			headers: {
+				Accept: "application/json",
+				Authorization: `Bearer ${refreshToken}`,
+				...COPILOT_HEADERS,
+			},
+			signal,
 		},
-		signal,
-	});
+		request,
+	);
 
 	if (!raw || typeof raw !== "object") {
 		throw new Error("Invalid Copilot token response");
@@ -354,12 +376,13 @@ async function refreshGitHubCopilotToken(
 	enterpriseDomain: string | undefined,
 	signal: AbortSignal,
 ): Promise<OAuthCredential> {
-	const credentials = await refreshGitHubCopilotAccessToken(refreshToken, enterpriseDomain, signal);
+	const credentials = await refreshGitHubCopilotAccessToken(refreshToken, enterpriseDomain, signal, fetch);
 	const { availableModelIds, classifierModelIds } = await fetchGitHubCopilotModels(
 		credentials.access,
 		enterpriseDomain,
 		signal,
 		{ maxRetries: 0, maxElapsedMs: 0 },
+		fetch,
 	);
 	return {
 		...credentials,
@@ -377,6 +400,7 @@ async function enableGitHubCopilotModel(
 	modelId: string,
 	enterpriseDomain: string | undefined,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<boolean> {
 	const baseUrl = getGitHubCopilotBaseUrl(token, enterpriseDomain);
 	const url = `${baseUrl}/models/${modelId}/policy`;
@@ -398,6 +422,7 @@ async function enableGitHubCopilotModel(
 			},
 			signal,
 			{ maxRetries: 2, maxElapsedMs: 5000 },
+			request,
 		);
 	} catch (error) {
 		if (signal.aborted) throw error;
@@ -418,11 +443,12 @@ async function enableGitHubCopilotModels(
 	modelIds: readonly string[],
 	enterpriseDomain: string | undefined,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<string[]> {
 	const enabledModelIds: string[] = [];
 	for (const modelId of modelIds) {
 		try {
-			if (await enableGitHubCopilotModel(token, modelId, enterpriseDomain, signal)) {
+			if (await enableGitHubCopilotModel(token, modelId, enterpriseDomain, signal, request)) {
 				enabledModelIds.push(modelId);
 			}
 		} catch (error) {
@@ -433,7 +459,11 @@ async function enableGitHubCopilotModels(
 	return enabledModelIds;
 }
 
-async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginGitHubCopilot(
+	interaction: ProviderAuthInteraction,
+	options?: LoginOptions,
+): Promise<OAuthCredential> {
+	const request = options?.fetch ?? fetch;
 	const input = await interaction.prompt({
 		type: "text",
 		message: "GitHub Enterprise URL/domain (blank for github.com)",
@@ -446,7 +476,7 @@ async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise
 	if (trimmed && !enterpriseDomain) throw new Error("Invalid GitHub Enterprise URL/domain");
 	const domain = enterpriseDomain || "github.com";
 
-	const device = await startDeviceFlow(domain, interaction.signal);
+	const device = await startDeviceFlow(domain, interaction.signal, request);
 	interaction.notify({
 		type: "device_code",
 		userCode: device.user_code,
@@ -455,11 +485,12 @@ async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise
 		expiresInSeconds: device.expires_in,
 	});
 
-	const githubAccessToken = await pollForGitHubAccessToken(domain, device, interaction.signal);
+	const githubAccessToken = await pollForGitHubAccessToken(domain, device, interaction.signal, request);
 	const credentials = await refreshGitHubCopilotAccessToken(
 		githubAccessToken,
 		enterpriseDomain ?? undefined,
 		interaction.signal,
+		request,
 	);
 	const models = await fetchGitHubCopilotModels(
 		credentials.access,
@@ -469,6 +500,7 @@ async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise
 			maxRetries: 2,
 			maxElapsedMs: 5000,
 		},
+		request,
 	);
 	let enabledModelIds: string[] = [];
 	if (models.policyModelIds.length > 0) {
@@ -478,6 +510,7 @@ async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise
 			models.policyModelIds,
 			enterpriseDomain ?? undefined,
 			interaction.signal,
+			request,
 		);
 	}
 	return {

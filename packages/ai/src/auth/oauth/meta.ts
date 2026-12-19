@@ -13,7 +13,8 @@
  * user must sign in again.
  */
 
-import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import type { FetchFunction } from "../../types.ts";
+import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
 import { trustedHttpUrl } from "./trusted-url.ts";
 
@@ -59,8 +60,8 @@ function positiveNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-async function startDeviceAuthorization(signal: AbortSignal): Promise<DeviceAuthorization> {
-	const response = await fetch(DEVICE_AUTHORIZATION_URL, {
+async function startDeviceAuthorization(signal: AbortSignal, request: FetchFunction): Promise<DeviceAuthorization> {
+	const response = await request(DEVICE_AUTHORIZATION_URL, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/x-www-form-urlencoded",
@@ -88,14 +89,18 @@ async function startDeviceAuthorization(signal: AbortSignal): Promise<DeviceAuth
 	};
 }
 
-async function pollForIdentityToken(device: DeviceAuthorization, signal: AbortSignal): Promise<string> {
+async function pollForIdentityToken(
+	device: DeviceAuthorization,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<string> {
 	return pollOAuthDeviceCodeFlow<string>({
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: device.expiresInSeconds,
 		waitBeforeFirstPoll: true,
 		signal,
 		poll: async () => {
-			const response = await fetch(DEVICE_TOKEN_URL, {
+			const response = await request(DEVICE_TOKEN_URL, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/x-www-form-urlencoded",
@@ -132,8 +137,12 @@ async function pollForIdentityToken(device: DeviceAuthorization, signal: AbortSi
 }
 
 /** Exchange an identity token for a Model API key. Keys are valid for about a day. */
-async function mintApiKey(identityToken: string, signal: AbortSignal): Promise<OAuthCredential> {
-	const response = await fetch(API_KEY_MINT_URL, {
+async function mintApiKey(
+	identityToken: string,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
+	const response = await request(API_KEY_MINT_URL, {
 		method: "POST",
 		headers: {
 			Accept: "application/json",
@@ -162,9 +171,10 @@ async function mintApiKey(identityToken: string, signal: AbortSignal): Promise<O
 	return { type: "oauth", refresh: identityToken, access: apiKey, expires: Date.now() + API_KEY_LIFETIME_MS };
 }
 
-async function loginMeta(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function loginMeta(interaction: ProviderAuthInteraction, options?: LoginOptions): Promise<OAuthCredential> {
+	const request = options?.fetch ?? fetch;
 	try {
-		const device = await startDeviceAuthorization(interaction.signal);
+		const device = await startDeviceAuthorization(interaction.signal, request);
 		interaction.notify({
 			type: "device_code",
 			userCode: device.userCode,
@@ -172,9 +182,9 @@ async function loginMeta(interaction: ProviderAuthInteraction): Promise<OAuthCre
 			intervalSeconds: device.intervalSeconds,
 			expiresInSeconds: device.expiresInSeconds,
 		});
-		const identityToken = await pollForIdentityToken(device, interaction.signal);
+		const identityToken = await pollForIdentityToken(device, interaction.signal, request);
 		interaction.notify({ type: "progress", message: "Enabling Meta Model API access..." });
-		return await mintApiKey(identityToken, interaction.signal);
+		return await mintApiKey(identityToken, interaction.signal, request);
 	} catch (e) {
 		// An in-flight fetch rejects with a DOMException on abort; the login UI matches on this message.
 		if (interaction.signal.aborted) throw new Error("Login cancelled");
@@ -189,7 +199,7 @@ export const metaOAuth: OAuthAuth = {
 
 	login: loginMeta,
 
-	refresh: (credential, signal) => mintApiKey(credential.refresh, signal),
+	refresh: (credential, signal) => mintApiKey(credential.refresh, signal, fetch),
 
 	async toAuth(credential) {
 		return { apiKey: credential.access };

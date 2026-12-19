@@ -13,6 +13,7 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
 	});
 }
 
+import type { FetchFunction } from "../../types.ts";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
@@ -108,9 +109,9 @@ function decodeJwt(token: string): JwtPayload | null {
 	}
 }
 
-async function fetchWithLoginCancellation(input: string, init: RequestInit): Promise<Response> {
+async function fetchWithLoginCancellation(input: string, init: RequestInit, request: FetchFunction): Promise<Response> {
 	try {
-		return await fetch(input, init);
+		return await request(input, init);
 	} catch (error) {
 		if (init.signal?.aborted) {
 			throw new Error("Login cancelled");
@@ -147,19 +148,24 @@ async function exchangeAuthorizationCode(
 	verifier: string,
 	redirectUri: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthToken> {
-	const response = await fetchWithLoginCancellation(TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams({
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			code_verifier: verifier,
-			redirect_uri: redirectUri,
-		}),
-		signal,
-	});
+	const response = await fetchWithLoginCancellation(
+		TOKEN_URL,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				client_id: CLIENT_ID,
+				code,
+				code_verifier: verifier,
+				redirect_uri: redirectUri,
+			}),
+			signal,
+		},
+		request,
+	);
 
 	return readTokenResponse(response, "exchange");
 }
@@ -184,13 +190,17 @@ async function refreshAccessToken(refreshToken: string, signal: AbortSignal): Pr
 	return readTokenResponse(response, "refresh");
 }
 
-async function startOpenAICodexDeviceAuth(signal: AbortSignal): Promise<DeviceAuthInfo> {
-	const response = await fetchWithLoginCancellation(DEVICE_USER_CODE_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ client_id: CLIENT_ID }),
-		signal,
-	});
+async function startOpenAICodexDeviceAuth(signal: AbortSignal, request: FetchFunction): Promise<DeviceAuthInfo> {
+	const response = await fetchWithLoginCancellation(
+		DEVICE_USER_CODE_URL,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ client_id: CLIENT_ID }),
+			signal,
+		},
+		request,
+	);
 
 	if (!response.ok) {
 		if (response.status === 404) {
@@ -228,21 +238,29 @@ async function startOpenAICodexDeviceAuth(signal: AbortSignal): Promise<DeviceAu
 	};
 }
 
-async function pollOpenAICodexDeviceAuth(device: DeviceAuthInfo, signal: AbortSignal): Promise<DeviceTokenSuccess> {
+async function pollOpenAICodexDeviceAuth(
+	device: DeviceAuthInfo,
+	signal: AbortSignal,
+	request: FetchFunction,
+): Promise<DeviceTokenSuccess> {
 	return pollOAuthDeviceCodeFlow<DeviceTokenSuccess>({
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: DEVICE_CODE_TIMEOUT_SECONDS,
 		signal,
 		poll: async () => {
-			const response = await fetchWithLoginCancellation(DEVICE_TOKEN_URL, {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					device_auth_id: device.deviceAuthId,
-					user_code: device.userCode,
-				}),
-				signal,
-			});
+			const response = await fetchWithLoginCancellation(
+				DEVICE_TOKEN_URL,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						device_auth_id: device.deviceAuthId,
+						user_code: device.userCode,
+					}),
+					signal,
+				},
+				request,
+			);
 
 			if (response.ok) {
 				const rawJson = await response.json();
@@ -334,12 +352,16 @@ async function exchangeAuthorizationCodeForCredentials(
 	verifier: string,
 	redirectUri: string,
 	signal: AbortSignal,
+	request: FetchFunction,
 ): Promise<OAuthCredential> {
-	return credentialsFromToken(await exchangeAuthorizationCode(code, verifier, redirectUri, signal));
+	return credentialsFromToken(await exchangeAuthorizationCode(code, verifier, redirectUri, signal, request));
 }
 
-async function loginOpenAICodexDeviceCode(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
-	const device = await startOpenAICodexDeviceAuth(interaction.signal);
+async function loginOpenAICodexDeviceCode(
+	interaction: ProviderAuthInteraction,
+	request: FetchFunction,
+): Promise<OAuthCredential> {
+	const device = await startOpenAICodexDeviceAuth(interaction.signal, request);
 	interaction.notify({
 		type: "device_code",
 		userCode: device.userCode,
@@ -347,12 +369,13 @@ async function loginOpenAICodexDeviceCode(interaction: ProviderAuthInteraction):
 		intervalSeconds: device.intervalSeconds,
 		expiresInSeconds: DEVICE_CODE_TIMEOUT_SECONDS,
 	});
-	const code = await pollOpenAICodexDeviceAuth(device, interaction.signal);
+	const code = await pollOpenAICodexDeviceAuth(device, interaction.signal, request);
 	return exchangeAuthorizationCodeForCredentials(
 		code.authorizationCode,
 		code.codeVerifier,
 		DEVICE_REDIRECT_URI,
 		interaction.signal,
+		request,
 	);
 }
 
@@ -393,7 +416,13 @@ async function loginOpenAICodex(
 		}
 
 		if (!code) throw new Error("Missing authorization code");
-		return await exchangeAuthorizationCodeForCredentials(code, verifier, REDIRECT_URI, interaction.signal);
+		return await exchangeAuthorizationCodeForCredentials(
+			code,
+			verifier,
+			REDIRECT_URI,
+			interaction.signal,
+			options?.fetch ?? fetch,
+		);
 	} finally {
 		callback?.close();
 	}
@@ -421,7 +450,7 @@ export const openaiCodexOAuth: OAuthAuth = {
 		});
 
 		if (method === OPENAI_CODEX_DEVICE_CODE_LOGIN_METHOD) {
-			return loginOpenAICodexDeviceCode(interaction);
+			return loginOpenAICodexDeviceCode(interaction, options?.fetch ?? fetch);
 		}
 		if (method !== OPENAI_CODEX_BROWSER_LOGIN_METHOD) {
 			throw new Error(`Unknown OpenAI Codex login method: ${method}`);

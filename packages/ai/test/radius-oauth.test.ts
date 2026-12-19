@@ -91,6 +91,42 @@ describe("Radius OAuth", () => {
 		expect(urls).toEqual([`${GATEWAY}/v1/oauth/device`, `${GATEWAY}/v1/oauth/token`]);
 	});
 
+	it("sends discovery, device and token requests through LoginOptions.fetch", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("login used the global fetch");
+			}),
+		);
+		const fetchMock = vi.fn(async (input: unknown) => {
+			const url = requestUrl(input);
+			if (url === `${GATEWAY}/v1/oauth/device`) {
+				return jsonResponse({
+					device_code: "device-code",
+					user_code: "ABCD-1234",
+					verification_uri: "https://radius-ui.example/pair",
+					expires_in: 600,
+					interval: 5,
+				});
+			}
+			if (url === `${GATEWAY}/v1/oauth`) return jsonResponse({});
+			return jsonResponse({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 });
+		});
+		const oauth = createRadiusOAuth({ name: "Radius", gateway: GATEWAY });
+
+		await expect(oauth.login(interaction("device-code"), { fetch: fetchMock })).resolves.toMatchObject({
+			access: "access-token",
+		});
+		await expect(oauth.login(interaction("browser"), { fetch: fetchMock })).rejects.toThrow(
+			`Invalid Radius OAuth config from ${GATEWAY}`,
+		);
+		expect(fetchMock.mock.calls.map(([input]) => requestUrl(input))).toEqual([
+			`${GATEWAY}/v1/oauth/device`,
+			`${GATEWAY}/v1/oauth/token`,
+			`${GATEWAY}/v1/oauth`,
+		]);
+	});
+
 	it("refreshes directly through the gateway without discovery", async () => {
 		const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
 			expect(requestUrl(input)).toBe(`${GATEWAY}/v1/oauth/token`);

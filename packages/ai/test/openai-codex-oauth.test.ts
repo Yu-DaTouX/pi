@@ -178,6 +178,40 @@ describe("OpenAI Codex OAuth", () => {
 		expect(pollTimes).toEqual([startTime.getTime(), startTime.getTime() + 5000]);
 	});
 
+	it("sends the device-code and token requests through LoginOptions.fetch", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", async () => {
+			throw new Error("login used the global fetch");
+		});
+		const fetchMock = vi.fn(async (input: unknown): Promise<Response> => {
+			const url = getUrl(input);
+			if (url.endsWith("/deviceauth/usercode")) {
+				return jsonResponse({ device_auth_id: "device-auth-id", user_code: "ABCD-1234", interval: "5" });
+			}
+			if (url.endsWith("/deviceauth/token")) {
+				return jsonResponse({ authorization_code: "oauth-code", code_verifier: "device-code-verifier" });
+			}
+			return jsonResponse({
+				access_token: createAccessToken("account-123"),
+				refresh_token: "refresh",
+				expires_in: 3600,
+			});
+		});
+
+		const loginPromise = openaiCodexOAuth.login(
+			{ signal: neverAbortedSignal, prompt: async () => "device_code", notify: () => {} },
+			{ fetch: fetchMock },
+		);
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(loginPromise).resolves.toMatchObject({ accountId: "account-123" });
+		expect(fetchMock.mock.calls.map(([input]) => getUrl(input))).toEqual([
+			"https://auth.openai.com/api/accounts/deviceauth/usercode",
+			"https://auth.openai.com/api/accounts/deviceauth/token",
+			"https://auth.openai.com/oauth/token",
+		]);
+	});
+
 	it("offers browser login first and uses the selected OpenAI Codex device code flow", async () => {
 		const accessToken = createAccessToken("account-456");
 		const selectPrompts: Array<{
