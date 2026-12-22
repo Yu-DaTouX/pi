@@ -382,7 +382,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("enables tool_stream for supported z.ai models with tools", async () => {
-		const model = getModel("zai", "glm-5.3")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const tools: Tool[] = [
 			{
 				name: "ping",
@@ -419,9 +419,9 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("stores z.ai tool_stream support in model compat metadata", () => {
-		expect(getModel("zai", "glm-5.3")?.compat?.zaiToolStream).toBe(true);
-		expect(getModel("zai", "glm-5.3-flash")?.compat?.zaiToolStream).toBe(true);
-		expect(getModel("zai", "glm-5.4")?.compat?.zaiToolStream).toBe(true);
+		for (const modelId of ["glm-5.3", "glm-5.3-flash", "glm-5.4"] as const) {
+			expect(getModel("zai", modelId)?.compat?.zaiToolStream).toBe(true);
+		}
 	});
 
 	it("stores z.ai effort metadata", () => {
@@ -479,12 +479,12 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("preserves z.ai thinking when replaying reasoning_content", async () => {
-		const model = getModel("zai", "glm-5.3")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const assistantMessage: AssistantMessage = {
 			role: "assistant",
 			api: "openai-completions",
 			provider: "zai",
-			model: "glm-5.3",
+			model: "glm-5.4",
 			content: [
 				{ type: "thinking", thinking: "prior reasoning", thinkingSignature: "reasoning_content" },
 				{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "README.md" } },
@@ -539,7 +539,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("omits z.ai GLM-5.3 reasoning_effort when thinking is off", async () => {
-		const model = getModel("zai", "glm-5.3")!;
+		const model = getModel("zai", "glm-5.4")!;
 		let payload: unknown;
 
 		await streamSimple(
@@ -567,7 +567,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("respects explicit z.ai tool_stream compat override", async () => {
-		const baseModel = getModel("zai", "glm-5.3")!;
+		const baseModel = getModel("zai", "glm-5.4")!;
 		const model = {
 			...baseModel,
 			compat: {
@@ -611,7 +611,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("omits tool_stream when no tools are provided", async () => {
-		const model = getModel("zai", "glm-5.3")!;
+		const model = getModel("zai", "glm-5.4")!;
 		let payload: unknown;
 
 		await streamSimple(
@@ -653,7 +653,7 @@ describe("openai-completions tool_choice", () => {
 			},
 		];
 
-		const model = getModel("zai", "glm-5.3")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const response = await streamSimple(
 			model,
 			{
@@ -1527,7 +1527,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("sends max_tokens for Z.AI completions models", async () => {
-		const cases = [getModel("zai", "glm-5.3-flash")!, getModel("zai", "glm-5.3")!] as const;
+		const cases = [getModel("zai", "glm-5.3-flash")!, getModel("zai", "glm-5.4")!] as const;
 
 		for (const model of cases) {
 			expect(model.compat?.maxTokensField).toBe("max_tokens");

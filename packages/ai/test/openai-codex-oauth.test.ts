@@ -212,7 +212,7 @@ describe("OpenAI Codex OAuth", () => {
 		]);
 	});
 
-	it("offers browser login first and uses the selected OpenAI Codex device code flow", async () => {
+	it("offers browser login first as the default, and an app ignoring it uses the selected device code flow", async () => {
 		const accessToken = createAccessToken("account-456");
 		const selectPrompts: Array<{
 			message: string;
@@ -286,6 +286,7 @@ describe("OpenAI Codex OAuth", () => {
 					{ id: "browser", label: "Browser login (default)" },
 					{ id: "device_code", label: "Device code login (headless)" },
 				],
+				default: "browser",
 			},
 		]);
 		expect(deviceInfos).toEqual([
