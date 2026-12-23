@@ -950,8 +950,7 @@ export function appendFastSummaryInstruction(
 	return null;
 }
 
-function messagesAfterMark(branchEntries: readonly SessionEntry[], mark: CapturedMessageMark): AgentMessage[] | null {
-	let at = -1;
+function findMarkEntryIndex(branchEntries: readonly SessionEntry[], mark: CapturedMessageMark): number {
 	for (let i = branchEntries.length - 1; i >= 0; i--) {
 		const entry = branchEntries[i];
 		if (entry.type !== "message") continue;
@@ -959,10 +958,14 @@ function messagesAfterMark(branchEntries: readonly SessionEntry[], mark: Capture
 		const ts = "timestamp" in m && typeof m.timestamp === "number" ? m.timestamp : undefined;
 		const callId = m.role === "toolResult" ? m.toolCallId : undefined;
 		if (m.role === mark.role && ts === mark.timestamp && callId === mark.toolCallId) {
-			at = i;
-			break;
+			return i;
 		}
 	}
+	return -1;
+}
+
+function messagesAfterMark(branchEntries: readonly SessionEntry[], mark: CapturedMessageMark): AgentMessage[] | null {
+	const at = findMarkEntryIndex(branchEntries, mark);
 	if (at < 0) return null;
 	// If a compaction or context_edit occurred after the captured provider payload,
 	// the cached prefix payload is stale and must not be reused.
@@ -1470,11 +1473,32 @@ export async function precomputeFastSummary(
 	if (signal?.aborted || !lastRequest) return null;
 	if (lastRequest.provider !== model.provider || lastRequest.modelId !== model.id) return null;
 
-	const history = collectHistoryUpToAnchor(branchEntries);
-	if (!history) return null;
+	const fullTail = messagesAfterMark(branchEntries, lastRequest.mark);
+	if (!fullTail) return null;
 
-	const tail = messagesAfterMark(branchEntries, lastRequest.mark);
-	if (!tail) return null;
+	// Prefer anchoring speculative compaction at lastRequest.mark so the background summary
+	// stays 100% on the already-cached prefix without double-paying uncached input for newly
+	// arrived tool results that have not yet been sent in a main turn.
+	let effectiveBranch = branchEntries;
+	let tail = fullTail;
+	let anchorTokens = tokensAtAnchor;
+	if (fullTail.length > 0 && canStartKeptMessages(fullTail[0])) {
+		const markIdx = findMarkEntryIndex(branchEntries, lastRequest.mark);
+		if (markIdx >= 0 && markIdx < branchEntries.length - 1) {
+			const candidateBranch = branchEntries.slice(0, markIdx + 1);
+			if (collectHistoryUpToAnchor(candidateBranch)) {
+				effectiveBranch = candidateBranch;
+				tail = [];
+				const assistant = fullTail.find((m): m is AssistantMessage => m.role === "assistant" && "usage" in m);
+				const u = assistant?.usage;
+				const sent = u ? u.input + u.cacheRead + u.cacheWrite : 0;
+				if (sent > 0) anchorTokens = sent;
+			}
+		}
+	}
+
+	const history = collectHistoryUpToAnchor(effectiveBranch);
+	if (!history) return null;
 
 	const partsChars = history.messages.reduce((sum, m, idx) => sum + serializeUntruncatedMessage(m, idx + 1).length, 0);
 	if (partsChars === 0) return null;
@@ -1486,12 +1510,12 @@ export async function precomputeFastSummary(
 		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
 	);
 	const windowSize = model.contextWindow > 0 ? model.contextWindow : 128_000;
-	const ratio = estimateTokensPerChar(tokensAtAnchor, 0, partsChars);
+	const ratio = estimateTokensPerChar(anchorTokens, 0, partsChars);
 	const tailText = tail
 		.map((m) => serializeUntruncatedMessage(m))
 		.filter(Boolean)
 		.join("\n\n");
-	const fastInput = estimateFastInputTokens(tail, tailText, ratio, tokensAtAnchor);
+	const fastInput = estimateFastInputTokens(tail, tailText, ratio, anchorTokens);
 	const fastMax = Math.min(maxTokens, windowSize - fastInput - FAST_MARGIN_TOKENS);
 	if (fastMax < FAST_MIN_OUTPUT_TOKENS) return null;
 
@@ -1502,12 +1526,12 @@ export async function precomputeFastSummary(
 			turnPrefixMessages: [],
 			isSplitTurn: false,
 			firstKeptEntryId: history.anchorEntryId,
-			tokensBefore: tokensAtAnchor,
+			tokensBefore: anchorTokens,
 			previousSummary: history.previousSummary,
 			fileOps: history.fileOps,
 			settings,
 		},
-		branchEntries,
+		branchEntries: effectiveBranch,
 		model,
 		apiKey: opts.apiKey,
 		headers: opts.headers,
@@ -1562,7 +1586,7 @@ export async function precomputeFastSummary(
 		fastMs: Date.now() - fastStart,
 		calls,
 		lengthRetries,
-		tokensAtAnchor,
+		tokensAtAnchor: anchorTokens,
 		summarizedMessages: history.messages,
 		previousSummary: history.previousSummary,
 		fileOps: history.fileOps,

@@ -647,8 +647,11 @@ describe("fastCompact execution", () => {
 		});
 
 		expect(artifact).not.toBeNull();
-		expect(artifact?.anchorEntryId).toBe("e4");
+		// Anchored at the last message the provider already cached; its response stays verbatim.
+		expect(artifact?.anchorEntryId).toBe("e3");
+		expect(artifact?.tokensAtAnchor).toBe(325_000);
 		expect(capturedInstruction).toContain("under about 1200 tokens");
+		expect(capturedInstruction).not.toContain("<recent-messages>");
 
 		// Simulate disk edit and a brand-new post-anchor turn that pushes context past 400K.
 		writeFileSync(targetFile, "export const LIMIT = 5;\n", "utf8");
@@ -681,7 +684,7 @@ describe("fastCompact execution", () => {
 		});
 
 		expect(committed).not.toBeNull();
-		expect(committed?.firstKeptEntryId).toBe("e5");
+		expect(committed?.firstKeptEntryId).toBe("e4");
 		expect(committed?.details?.precompacted).toBe(true);
 		expect(committed?.details?.path).toBe("prefix");
 		expect(committed?.summary).toContain("export const LIMIT = 5;");
@@ -689,7 +692,7 @@ describe("fastCompact execution", () => {
 		expect(readFileSync(`${sessionFile}.history.txt`, "utf8")).toContain("updated config.mjs");
 
 		// Invariant 1: anchor missing after branch switch -> null (safe fallback)
-		const diverged = extendedBranch.filter((e) => e.id !== "e4");
+		const diverged = extendedBranch.filter((e) => e.id !== "e3");
 		expect(
 			await finalizeSpeculativeCompaction({
 				artifact: artifact!,
@@ -725,11 +728,11 @@ describe("fastCompact execution", () => {
 
 		// Invariant 3: first post-anchor entry is toolResult (not turn start) -> null (safe fallback)
 		const midTurnBranch: SessionEntry[] = [
-			...anchorBranch,
+			...anchorBranch.slice(0, 3),
 			{
 				type: "message",
 				id: "e5-tr",
-				parentId: "e4",
+				parentId: "e3",
 				timestamp: "2026-12-14T00:01:00Z",
 				message: {
 					role: "toolResult",
@@ -783,22 +786,19 @@ describe("fastCompact execution", () => {
 			}),
 		).toBeNull();
 
-		// Invariant 5: custom_message after lastRequest.mark is included in tail text
+		// Invariant 5: a custom_message after lastRequest.mark stays verbatim instead of being summarized
 		capturedInstruction = "";
-		const withCustomAfterMark: SessionEntry[] = [
-			...anchorBranch,
-			{
-				type: "custom_message",
-				id: "cm-after",
-				parentId: "e4",
-				timestamp: "2026-12-14T00:00:28Z",
-				customType: "note",
-				content: "CUSTOM_MARKER_AFTER_MARK",
-				display: true,
-			},
-		];
+		const customAfterMark: SessionEntry = {
+			type: "custom_message",
+			id: "cm-after",
+			parentId: "e4",
+			timestamp: "2026-12-14T00:00:28Z",
+			customType: "note",
+			content: "CUSTOM_MARKER_AFTER_MARK",
+			display: true,
+		};
 		const customArtifact = await precomputeFastSummary({
-			branchEntries: withCustomAfterMark,
+			branchEntries: [...anchorBranch, customAfterMark],
 			settings,
 			tokensAtAnchor: 325_000,
 			model,
@@ -806,7 +806,50 @@ describe("fastCompact execution", () => {
 			cwd: dir,
 			lastRequest: baseLastRequest,
 		});
-		expect(customArtifact).not.toBeNull();
-		expect(capturedInstruction).toContain("CUSTOM_MARKER_AFTER_MARK");
+		expect(customArtifact?.anchorEntryId).toBe("e3");
+		expect(capturedInstruction).not.toContain("CUSTOM_MARKER_AFTER_MARK");
+
+		// Invariant 6: a tool result cannot start the kept part, so the anchor moves to the branch end
+		// and the unsent messages go into the summary request.
+		const trailingResult: SessionEntry = {
+			type: "message",
+			id: "e4-tr",
+			parentId: "e3",
+			timestamp: "2026-12-14T00:00:03Z",
+			message: { ...t1, toolCallId: "c2", timestamp: 1003, content: [{ type: "text", text: "UNSENT_TOOL_RESULT" }] },
+		};
+		const trailingArtifact = await precomputeFastSummary({
+			branchEntries: [...anchorBranch.slice(0, 3), trailingResult],
+			settings,
+			tokensAtAnchor: 325_000,
+			model,
+			streamFn,
+			cwd: dir,
+			lastRequest: baseLastRequest,
+		});
+		expect(trailingArtifact?.anchorEntryId).toBe("e4-tr");
+		expect(capturedInstruction).toContain("UNSENT_TOOL_RESULT");
+
+		// Warming starts at 80% of the threshold, so a kept part of 35% (that 20% plus large tool results)
+		// must still commit; 50% must not.
+		const commitWithTail = (share: number) => {
+			const chars = settings.maxTokens * share * 4;
+			const longTail: SessionEntry = {
+				type: "message",
+				id: "e5-long",
+				parentId: "e4",
+				timestamp: "2026-12-14T00:01:00Z",
+				message: { role: "user", content: "x".repeat(chars), timestamp: 2000 },
+			};
+			return finalizeSpeculativeCompaction({
+				artifact: artifact!,
+				preparation: { ...prep, tokenScale: 1 },
+				branchEntries: [...anchorBranch, longTail],
+				model,
+				cwd: dir,
+			});
+		};
+		expect(await commitWithTail(0.35)).not.toBeNull();
+		expect(await commitWithTail(0.5)).toBeNull();
 	});
 });
