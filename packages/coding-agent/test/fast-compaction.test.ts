@@ -851,5 +851,40 @@ describe("fastCompact execution", () => {
 		};
 		expect(await commitWithTail(0.35)).not.toBeNull();
 		expect(await commitWithTail(0.5)).toBeNull();
+
+		// A request that was sent but gave no usable summary reports why, and what it cost.
+		const precomputeAnswering = (answer: Partial<AssistantMessage>) =>
+			precomputeFastSummary({
+				branchEntries: anchorBranch,
+				settings,
+				tokensAtAnchor: 325_000,
+				model,
+				streamFn: async (m) =>
+					streamResult({
+						role: "assistant",
+						api: m.api,
+						provider: m.provider,
+						model: m.id,
+						stopReason: "stop",
+						content: [],
+						usage: makeUsage(1_000, 10),
+						timestamp: Date.now(),
+						...answer,
+					}),
+				cwd: dir,
+				lastRequest: baseLastRequest,
+			});
+		await expect(
+			precomputeAnswering({ content: [{ type: "text", text: "longer than its source ".repeat(2_000) }] }),
+		).rejects.toMatchObject({ category: "grew", usage: { input: 1_000 } });
+		await expect(precomputeAnswering({ stopReason: "error", errorMessage: "boom" })).rejects.toMatchObject({
+			category: "error",
+			message: "boom",
+		});
+		// Both attempts were paid for.
+		await expect(precomputeAnswering({ stopReason: "length" })).rejects.toMatchObject({
+			category: "length",
+			usage: { input: 2_000 },
+		});
 	});
 });

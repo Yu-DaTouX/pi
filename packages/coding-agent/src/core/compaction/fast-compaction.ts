@@ -63,6 +63,8 @@ export interface FastCompactionOptions {
 	env?: Record<string, string>;
 	customInstructions?: string;
 	signal?: AbortSignal;
+	/** Ends the summary requests only: a summary that arrived in time still finishes its file work. */
+	deadline?: AbortSignal;
 	thinkingLevel?: ThinkingLevel;
 	streamFn?: StreamFn;
 	retry?: RetryPolicy;
@@ -241,6 +243,7 @@ const USER_ENTRY_PREFIX = /^\[#\d+\.\d+\] /;
 
 type SummaryErrorCategory =
 	| "aborted"
+	| "timeout"
 	| "capacity"
 	| "rate"
 	| "length"
@@ -1003,7 +1006,22 @@ function addUsage(a: Usage | undefined, b: Usage | undefined): Usage | undefined
 	return combineUsage(a, b);
 }
 
-function throwForFailedResponse(response: AssistantMessage, signal: AbortSignal | undefined): never {
+function throwIfOutOfTime({ signal, deadline }: FastCompactionOptions, usage?: Usage): void {
+	if (deadline?.aborted && !signal?.aborted) {
+		throw new FastSummaryError("timeout", "no summary within the time limit", usage);
+	}
+}
+
+/** The signal for one summary request; throws when no time is left to send it. */
+function requestSignal(opts: FastCompactionOptions): AbortSignal | undefined {
+	throwIfOutOfTime(opts);
+	const { signal, deadline } = opts;
+	return signal && deadline ? AbortSignal.any([signal, deadline]) : (signal ?? deadline);
+}
+
+function throwForFailedResponse(response: AssistantMessage, opts: FastCompactionOptions): never {
+	throwIfOutOfTime(opts, response.usage);
+	const { signal } = opts;
 	const message = response.errorMessage || "summarization failed";
 	const category: SummaryErrorCategory =
 		signal?.aborted || response.stopReason === "aborted"
@@ -1038,7 +1056,7 @@ async function runColdSummary(
 
 	const coldReasoning = clampColdThinkingLevel(opts.thinkingLevel);
 	const requestOptions: SimpleStreamOptions = {
-		signal: opts.signal,
+		signal: requestSignal(opts),
 		apiKey: opts.apiKey,
 		headers: opts.headers,
 		env: opts.env,
@@ -1060,7 +1078,7 @@ async function runColdSummary(
 	);
 
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
-		throwForFailedResponse(response, opts.signal);
+		throwForFailedResponse(response, opts);
 	}
 	if (response.stopReason === "length") {
 		throw new FastSummaryError("length", "summary hit the token cap", response.usage);
@@ -1093,8 +1111,9 @@ async function runPrefixSummary(
 		throw new FastSummaryError("unsupported", `no fast path for api ${opts.model.api}`);
 	}
 
+	const signal = requestSignal(opts);
 	const requestOptions: SimpleStreamOptions = {
-		signal: opts.signal,
+		signal,
 		apiKey: opts.apiKey,
 		headers: opts.headers,
 		env: opts.env,
@@ -1113,12 +1132,12 @@ async function runPrefixSummary(
 				? (await opts.streamFn(opts.model, context, requestOptions)).result()
 				: completeSimple(opts.model, context, requestOptions),
 		opts.retry,
-		opts.signal,
+		signal,
 		opts.callbacks,
 	);
 
 	if (response.stopReason === "error" || response.stopReason === "aborted") {
-		throwForFailedResponse(response, opts.signal);
+		throwForFailedResponse(response, opts);
 	}
 	if (response.stopReason === "length") {
 		throw new FastSummaryError("length", "summary hit the token cap", response.usage);
@@ -1217,7 +1236,12 @@ export async function fastCompact(opts: FastCompactionOptions): Promise<Compacti
 			} catch (error) {
 				const fastErr = error instanceof FastSummaryError ? error : undefined;
 				usage = addUsage(usage, fastErr?.usage);
-				if (signal?.aborted || fastErr?.category === "aborted" || fastErr?.category === "rate") {
+				if (
+					signal?.aborted ||
+					opts.deadline?.aborted ||
+					fastErr?.category === "aborted" ||
+					fastErr?.category === "rate"
+				) {
 					throw error;
 				}
 				if (fastErr?.category === "length" && fastAttempt === 0) {
@@ -1464,7 +1488,8 @@ function collectHistoryUpToAnchor(branchEntries: SessionEntry[]): {
 
 /**
  * Warm a prefix-cached compaction summary in the background without mutating session state.
- * Only uses the cache-preserving prefix path; returns null on any mismatch, abort, or error.
+ * Only uses the cache-preserving prefix path; returns null when that path does not apply. Once a request
+ * was sent, a failure or abort throws with the usage it cost.
  */
 export async function precomputeFastSummary(
 	opts: PrecomputeFastSummaryOptions,
@@ -1563,19 +1588,23 @@ export async function precomputeFastSummary(
 		} catch (error) {
 			const fastErr = error instanceof FastSummaryError ? error : undefined;
 			usage = addUsage(usage, fastErr?.usage);
-			if (signal?.aborted || fastErr?.category === "aborted") return null;
-			if (fastErr?.category === "length" && attempt === 0) {
+			if (fastErr?.category === "unsupported") return null;
+			if (!signal?.aborted && fastErr?.category === "length" && attempt === 0) {
 				lengthRetries++;
 				continue;
 			}
-			return null;
+			const failure = fastCompactionFailureInfo(error);
+			throw new FastSummaryError(fastErr?.category ?? "error", failure.message, usage);
 		}
 	}
 
-	if (!summary || signal?.aborted) return null;
+	if (signal?.aborted) throw new FastSummaryError("aborted", "Precompaction cancelled", usage);
+	if (!summary) throw new FastSummaryError("empty", "empty summary", usage);
 	const summaryTokens = Math.ceil(summary.length * ratio);
 	const sourceTokens = Math.ceil((partsChars + (history.previousSummary?.length ?? 0)) * ratio);
-	if (summaryTokens >= sourceTokens) return null;
+	if (summaryTokens >= sourceTokens) {
+		throw new FastSummaryError("grew", `summary (${summaryTokens}) not smaller than source (${sourceTokens})`, usage);
+	}
 
 	return {
 		anchorEntryId: history.anchorEntryId,

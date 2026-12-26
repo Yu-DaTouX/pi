@@ -13,7 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
 	type AfterToolCallContext,
@@ -353,6 +353,19 @@ export interface ExtensionBindings {
 export type QueuedInputDisposition = "handled" | "queued";
 export type PromptDisposition = QueuedInputDisposition | "started";
 
+/** A compaction summary being prepared, or ready, in the background. */
+interface SpeculativeCompaction {
+	anchorEntryId: string;
+	tokensAtAnchor: number;
+	model: Model<any>;
+	startedAt: number;
+	abortController: AbortController;
+	state: "running" | "ready" | "ended";
+	/** Set while `state` is "ready". */
+	artifact?: SpeculativeCompactionArtifact;
+	promise: Promise<SpeculativeCompactionArtifact | null>;
+}
+
 /** Per-turn or deferred model / thinking override. */
 export interface TurnModelOverride {
 	model?: { provider: string; modelId: string };
@@ -509,14 +522,10 @@ export class AgentSession {
 	private _fastCompactionFailures = 0;
 	private _fastCompactionLastFailureAt = 0;
 	private _pendingFastCompactionDiagnostic: Record<string, unknown> | undefined;
-	private _speculativeCompaction:
-		| {
-				anchorEntryId: string;
-				tokensAtAnchor: number;
-				abortController: AbortController;
-				promise: Promise<SpeculativeCompactionArtifact | null>;
-		  }
-		| undefined = undefined;
+	/** Covers the slowest summaries seen in practice (75 s for one request) with room for a second stage. */
+	private _fastCompactionTimeLimitMs = 180_000;
+	private _speculativeCompaction: SpeculativeCompaction | undefined = undefined;
+	private _disposed = false;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -1641,6 +1650,8 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._disposed = true;
+		this._cancelSpeculativeCompaction("session closed");
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1655,7 +1666,6 @@ export class AgentSession {
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
 		this._disconnectFromAgent();
-		this._cancelSpeculativeCompaction();
 		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
@@ -2990,7 +3000,7 @@ export class AgentSession {
 
 		const previousModel = this.model;
 		if (!modelsAreEqual(previousModel, model)) {
-			this._cancelSpeculativeCompaction();
+			this._cancelSpeculativeCompaction("model changed");
 		}
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
 		this.agent.state.model = model;
@@ -3238,51 +3248,40 @@ export class AgentSession {
 		const retryCallbacks = this._summarizationRetryCallbacks({ source: "compaction", reason });
 
 		if (preparation.settings.strategy === "fast") {
-			if (reason === "threshold" && !customInstructions && this._speculativeCompaction) {
-				const spec = this._speculativeCompaction;
-				this._speculativeCompaction = undefined;
-				const onAbort = () => spec.abortController.abort();
-				signal.addEventListener("abort", onAbort, { once: true });
-				try {
-					const artifact = await spec.promise;
-					if (signal.aborted) {
-						throw new Error("Compaction cancelled");
-					}
-					if (artifact) {
-						const committed = await finalizeSpeculativeCompaction({
-							artifact,
-							preparation,
-							branchEntries,
-							model: request.model,
-							cwd: this._cwd,
-							sessionFile: this.sessionFile,
-							signal,
-						});
-						if (committed) {
-							this._fastCompactionFailures = 0;
-							return committed;
-						}
-					}
-				} finally {
-					signal.removeEventListener("abort", onAbort);
-				}
-			}
+			// Each fast stage waits out its own request timeouts and retries, so an endpoint that never answers
+			// would cost them all in turn. They share one limit; the default compaction below keeps Pi's own.
 			const startedAt = Date.now();
-			const circuitOpen =
-				this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
-				startedAt - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS;
-			if (circuitOpen) {
-				this._pendingFastCompactionDiagnostic = {
-					path: "pi-default",
-					category: "circuit-open",
-					message: `${this._fastCompactionFailures} consecutive failures`,
-					consecutiveFailures: this._fastCompactionFailures,
-					chunks: 0,
-					calls: 0,
-					ms: 0,
-				};
-			} else {
-				try {
+			const deadline = new AbortController();
+			const deadlineTimer = setTimeout(() => deadline.abort(), this._fastCompactionTimeLimitMs);
+			try {
+				if (reason === "threshold" && !customInstructions && this._speculativeCompaction) {
+					const committed = await this._commitSpeculativeCompaction(
+						this._speculativeCompaction,
+						preparation,
+						branchEntries,
+						request.model,
+						signal,
+						deadline.signal,
+					);
+					if (committed) {
+						this._fastCompactionFailures = 0;
+						return committed;
+					}
+				}
+				const circuitOpen =
+					this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
+					Date.now() - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS;
+				if (circuitOpen) {
+					this._pendingFastCompactionDiagnostic = {
+						path: "pi-default",
+						category: "circuit-open",
+						message: `${this._fastCompactionFailures} consecutive failures`,
+						consecutiveFailures: this._fastCompactionFailures,
+						chunks: 0,
+						calls: 0,
+						ms: 0,
+					};
+				} else {
 					const fastResult = await fastCompact({
 						preparation,
 						branchEntries,
@@ -3292,6 +3291,7 @@ export class AgentSession {
 						env: request.env,
 						customInstructions,
 						signal,
+						deadline: deadline.signal,
 						thinkingLevel: request.thinkingLevel,
 						streamFn: this.agent.streamFunction,
 						retry: retrySettings,
@@ -3304,24 +3304,26 @@ export class AgentSession {
 					});
 					this._fastCompactionFailures = 0;
 					return fastResult;
-				} catch (error) {
-					if (signal.aborted || isFastCompactionAbortError(error)) {
-						throw error;
-					}
-					this._fastCompactionFailures++;
-					this._fastCompactionLastFailureAt = Date.now();
-					const failure = fastCompactionFailureInfo(error);
-					this._pendingFastCompactionDiagnostic = {
-						path: "pi-default",
-						category: failure.category,
-						message: failure.message,
-						consecutiveFailures: this._fastCompactionFailures,
-						chunks: 0,
-						calls: 0,
-						...(failure.usage ? { usage: failure.usage } : {}),
-						ms: Date.now() - startedAt,
-					};
 				}
+			} catch (error) {
+				if (signal.aborted || isFastCompactionAbortError(error)) {
+					throw error;
+				}
+				this._fastCompactionFailures++;
+				this._fastCompactionLastFailureAt = Date.now();
+				const failure = fastCompactionFailureInfo(error);
+				this._pendingFastCompactionDiagnostic = {
+					path: "pi-default",
+					category: failure.category,
+					message: failure.message,
+					consecutiveFailures: this._fastCompactionFailures,
+					chunks: 0,
+					calls: 0,
+					...(failure.usage ? { usage: failure.usage } : {}),
+					ms: Date.now() - startedAt,
+				};
+			} finally {
+				clearTimeout(deadlineTimer);
 			}
 		}
 
@@ -3341,11 +3343,98 @@ export class AgentSession {
 		);
 	}
 
-	private _cancelSpeculativeCompaction(): void {
+	/** Commit the background summary once it is ready; undefined when a fresh summary is needed. */
+	private async _commitSpeculativeCompaction(
+		spec: SpeculativeCompaction,
+		preparation: CompactionPreparation,
+		branchEntries: SessionEntry[],
+		model: Model<any>,
+		signal: AbortSignal,
+		deadline: AbortSignal,
+	): Promise<CompactionResult | undefined> {
+		this._speculativeCompaction = undefined;
+		const onAbort = () => this._discardSpeculativeCompaction(spec, "discarded", "stopped");
+		const onDeadline = () => this._discardSpeculativeCompaction(spec, "timeout", "no summary within the time limit");
+		signal.addEventListener("abort", onAbort, { once: true });
+		deadline.addEventListener("abort", onDeadline, { once: true });
+		let artifact: SpeculativeCompactionArtifact | null;
+		try {
+			artifact = await spec.promise;
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+			deadline.removeEventListener("abort", onDeadline);
+		}
+		if (signal.aborted) throw new Error("Compaction cancelled");
+		if (!artifact) return undefined;
+		let committed: CompactionResult | null = null;
+		try {
+			committed = await finalizeSpeculativeCompaction({
+				artifact,
+				preparation,
+				branchEntries,
+				model,
+				cwd: this._cwd,
+				sessionFile: this.sessionFile,
+				signal,
+			});
+		} finally {
+			if (!committed) {
+				const why = signal.aborted ? "stopped" : "no longer fits the session";
+				this._discardSpeculativeCompaction(spec, "discarded", why);
+			}
+		}
+		return committed ?? undefined;
+	}
+
+	private _cancelSpeculativeCompaction(reason: string): void {
 		const spec = this._speculativeCompaction;
 		if (!spec) return;
 		this._speculativeCompaction = undefined;
+		this._discardSpeculativeCompaction(spec, "discarded", reason);
+	}
+
+	/** Stop a background summary that will not be used and record it, unless it already ended by itself. */
+	private _discardSpeculativeCompaction(
+		spec: SpeculativeCompaction,
+		category: "discarded" | "timeout",
+		message: string,
+	): void {
+		if (spec.state === "ended") return;
+		const usage = spec.artifact?.usage;
+		spec.state = "ended";
+		spec.artifact = undefined;
 		spec.abortController.abort();
+		this._recordPrecompaction(spec, category, message, usage);
+	}
+
+	/**
+	 * Keep a trace of a background summary that did not become a compaction, and count what it cost.
+	 * Runs outside the turn that started it, so a failure to write must not reach that turn.
+	 */
+	private _recordPrecompaction(
+		spec: SpeculativeCompaction,
+		category: string,
+		message: string,
+		usage: Usage | undefined,
+	): void {
+		// Appending would bring back the file of a session that was deleted meanwhile.
+		if (this.sessionFile && !existsSync(this.sessionFile)) return;
+		const entries: SessionEntry[] = [];
+		try {
+			const data = { path: "precompact", category, message, ms: Date.now() - spec.startedAt };
+			const noteId = this.sessionManager.appendCustomEntry(FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE, data);
+			const note = this.sessionManager.getEntry(noteId);
+			if (note) entries.push(note);
+			if (usage && (usage.totalTokens > 0 || usage.cost.total > 0)) {
+				entries.push(
+					this.sessionManager.appendUsage("precompact", spec.model.provider, spec.model.id, usage, category),
+				);
+			}
+		} catch {
+			// The session file could not be written; the next message append reports that.
+		}
+		if (this._disposed) return;
+		for (const entry of entries) this._emit({ type: "entry_appended", entry });
 	}
 
 	private _maybeStartSpeculativeCompaction(branchEntries: SessionEntry[], tokensAtAnchor: number): void {
@@ -3381,17 +3470,17 @@ export class AgentSession {
 			if (anchorValid && tokensAtAnchor - existing.tokensAtAnchor < Math.floor(effectiveLimit * 0.25)) {
 				return;
 			}
-			this._cancelSpeculativeCompaction();
+			this._cancelSpeculativeCompaction("replaced by a newer summary");
 		}
 
 		const abortController = new AbortController();
 		const branchSnapshot = [...branchEntries];
 		const requestSnapshot: CapturedProviderRequest = { ...lastRequest };
-		const promise = (async (): Promise<SpeculativeCompactionArtifact | null> => {
+		const run = async (): Promise<SpeculativeCompactionArtifact | null> => {
 			try {
 				const request = await this._getSummarizationRequestAuth(model, abortController.signal);
 				if (abortController.signal.aborted) return null;
-				return await precomputeFastSummary({
+				const artifact = await precomputeFastSummary({
 					branchEntries: branchSnapshot,
 					settings,
 					tokensAtAnchor,
@@ -3407,21 +3496,34 @@ export class AgentSession {
 					cwd: this._cwd,
 					lastRequest: requestSnapshot,
 				});
-			} catch {
+				spec.state = artifact ? "ready" : "ended";
+				spec.artifact = artifact ?? undefined;
+				return artifact;
+			} catch (error) {
+				// A discarded summary was recorded when it was discarded. Adding an entry for it now could
+				// move the leaf of a session that has since gone on, or was closed.
+				if (abortController.signal.aborted) return null;
+				spec.state = "ended";
+				const { category, message, usage } = fastCompactionFailureInfo(error);
+				this._recordPrecompaction(spec, category, message, usage);
 				return null;
 			}
-		})();
-
-		this._speculativeCompaction = {
+		};
+		const spec: SpeculativeCompaction = {
 			anchorEntryId,
 			tokensAtAnchor,
+			model,
+			startedAt: now,
 			abortController,
-			promise,
+			state: "running",
+			promise: Promise.resolve(null),
 		};
+		this._speculativeCompaction = spec;
+		spec.promise = run();
 	}
 
 	private _finalizeBuiltInCompactionState(fromExtension: boolean): void {
-		this._cancelSpeculativeCompaction();
+		this._cancelSpeculativeCompaction("another compaction finished first");
 		if (this._lastProviderRequestRef) {
 			this._lastProviderRequestRef.current = undefined;
 		}
@@ -3608,7 +3710,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
-		this._cancelSpeculativeCompaction();
+		this._cancelSpeculativeCompaction("stopped");
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -3962,7 +4064,7 @@ export class AgentSession {
 		this.settingsManager.setRuntimeCompactionOverrides(patch);
 		const effective = this.settingsManager.getCompactionSettings(this.model);
 		if (effective.strategy !== "fast" || effective.precompact === false) {
-			this._cancelSpeculativeCompaction();
+			this._cancelSpeculativeCompaction("precompaction turned off");
 		}
 		if (this._lastProviderRequestRef && this.settingsManager.getCompactionStrategy() !== "fast") {
 			this._lastProviderRequestRef.current = undefined;
@@ -4406,7 +4508,7 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
-		this._cancelSpeculativeCompaction();
+		this._cancelSpeculativeCompaction("session reloaded");
 		if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
@@ -4835,6 +4937,9 @@ export class AgentSession {
 				summaryUsage = extensionSummary.usage;
 			}
 
+			// Before the leaf moves, so its note stays on the branch being left.
+			if (summaryText || newLeafId !== oldLeafId) this._cancelSpeculativeCompaction("moved to another branch");
+
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
@@ -4867,9 +4972,8 @@ export class AgentSession {
 			}
 
 			// Update finalized context from the canonical session projection.
-			if (this.sessionManager.getLeafId() !== oldLeafId) {
-				this._cancelSpeculativeCompaction();
-				if (this._lastProviderRequestRef) this._lastProviderRequestRef.current = undefined;
+			if (this.sessionManager.getLeafId() !== oldLeafId && this._lastProviderRequestRef) {
+				this._lastProviderRequestRef.current = undefined;
 			}
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
