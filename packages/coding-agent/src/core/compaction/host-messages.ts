@@ -5,6 +5,7 @@
 
 export type HostMessageKind =
 	| "subagent-notice"
+	| "session-message"
 	| "continuation"
 	| "quota-resume"
 	| "host-notice"
@@ -13,6 +14,7 @@ export type HostMessageKind =
 	| "side-question";
 
 const SUBAGENT_NOTICE = /^\s*<subagent-notification\b/;
+const SESSION_MESSAGE = /^\s*<session-message\b/;
 const CONTINUATION = /^\s*\[(?:循环恢复|模型错误恢复|额度换号) · 自动继续|^\s*\[Auto-continue 1\/1\]/;
 const QUOTA_RESUME = /^\s*额度已恢复，请从上一轮中断的地方继续完成任务。\s*$/;
 // The last two heads come from older host versions and still appear in old sessions.
@@ -26,6 +28,7 @@ const SIDE_QUESTION = /^\s*<side-question>\r?\n[\s\S]*\r?\n<\/side-question>\s*$
 export function classifyHostMessage(text: string): HostMessageKind | null {
 	if (!text) return null;
 	if (SUBAGENT_NOTICE.test(text)) return "subagent-notice";
+	if (SESSION_MESSAGE.test(text)) return "session-message";
 	if (CONTINUATION.test(text)) return "continuation";
 	if (QUOTA_RESUME.test(text)) return "quota-resume";
 	if (HOST_NOTICE.test(text) || WRAP_UP.test(text)) return "host-notice";
@@ -36,9 +39,14 @@ export function classifyHostMessage(text: string): HostMessageKind | null {
 }
 
 /**
- * Whether a host message carries task content from another session (a subagent report, the parent's follow-up or fork task)
+ * Whether a host message carries task content from another session (a subagent report, a message between sessions, the parent's follow-up or fork task)
  * that compaction should keep, labelled as not coming from the user. Other host messages are dropped.
  */
 export function isOtherSessionMessage(kind: HostMessageKind): boolean {
-	return kind === "subagent-notice" || kind === "parent-followup" || kind === "fork-directive";
+	return (
+		kind === "subagent-notice" ||
+		kind === "session-message" ||
+		kind === "parent-followup" ||
+		kind === "fork-directive"
+	);
 }

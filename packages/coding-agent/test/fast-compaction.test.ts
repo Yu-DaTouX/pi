@@ -220,6 +220,9 @@ describe("fast compaction helpers", () => {
 		expect(classifyHostMessage('<subagent-notification id="s1" status="done">\nok\n</subagent-notification>')).toBe(
 			"subagent-notice",
 		);
+		expect(classifyHostMessage('<session-message id="m1" kind="message">\nhi\n</session-message>')).toBe(
+			"session-message",
+		);
 		expect(classifyHostMessage("[额度换号 · 自动继续 1/1]\n中断")).toBe("continuation");
 		expect(classifyHostMessage("[Auto-continue 1/1] retry")).toBe("continuation");
 		expect(classifyHostMessage("额度已恢复，请从上一轮中断的地方继续完成任务。")).toBe("quota-resume");
