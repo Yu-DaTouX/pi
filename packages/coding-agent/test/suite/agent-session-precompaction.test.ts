@@ -35,6 +35,8 @@ const SUMMARY_TEXT = "## Goal\nFinish the long task.\n\n## Progress\nRead the fi
 
 interface Scenario {
 	contextWindow: number;
+	/** Optional override for the compaction token cap (defaults to 400k). */
+	maxTokens?: number;
 	/** Characters in the opening prompt (about four per token). */
 	promptChars: number;
 	/** Characters returned by each tool call. */
@@ -49,12 +51,14 @@ interface Scenario {
 	fastLimitMs?: number;
 	sessionManager?: SessionManager;
 	onCompactionStart?: (harness: Harness) => void;
+	/** Optional hook called on each main model request (1-based). Returning "hang" holds the stream until aborted. */
+	onMainRequest?: (requestNo: number, harness: Harness) => "hang" | undefined;
 }
 
 interface Run {
 	harness: Harness;
 	summaryCalls: () => number;
-	compactions: () => Array<{ ms: number; precompacted: boolean }>;
+	compactions: () => Array<{ ms: number; precompacted: boolean; path?: string }>;
 	/** Persisted compaction notes, as `path/category`. */
 	notes: () => string[];
 	/** Persisted usage entries of background summaries. */
@@ -93,7 +97,13 @@ async function startScenario(scenario: Scenario): Promise<Run> {
 	};
 	const harness = await createHarness({
 		models: [{ id: "small-window", contextWindow: scenario.contextWindow, maxTokens: 128_000 }],
-		settings: { compaction: COMPACTION_SETTINGS, retry: { enabled: false } },
+		settings: {
+			compaction: {
+				...COMPACTION_SETTINGS,
+				...(scenario.maxTokens !== undefined ? { maxTokens: scenario.maxTokens } : {}),
+			},
+			retry: { enabled: false },
+		},
 		tools: [workTool],
 		sessionManager: scenario.sessionManager,
 	});
@@ -110,13 +120,26 @@ async function startScenario(scenario: Scenario): Promise<Run> {
 	}
 
 	let toolCallsLeft = 0;
+	let mainRequests = 0;
 	let summaryCalls = 0;
 	harness.session.agent.streamFunction = (requestModel, context, options) => {
 		const stream = createAssistantMessageEventStream();
 		// Summary requests carry no tools; the agent's own requests carry the work tool.
 		const isMainRequest = getCurrentTools(context.messages).length > 0;
 		const tokens = context.messages.reduce((sum, message) => sum + estimateTokens(message as AgentMessage), 0);
+		const fail = (reason: "aborted" | "error", errorMessage: string) =>
+			stream.push({
+				type: "error",
+				reason,
+				error: {
+					...fauxAssistantMessage("", { stopReason: reason, errorMessage }),
+					api: requestModel.api,
+					provider: requestModel.provider,
+					model: requestModel.id,
+				},
+			});
 		if (isMainRequest) {
+			mainRequests++;
 			lastRequest.current = {
 				payload: { input: context.messages.map((message) => ({ role: message.role })) },
 				provider: requestModel.provider,
@@ -124,21 +147,16 @@ async function startScenario(scenario: Scenario): Promise<Run> {
 				api: requestModel.api,
 				mark: captureMessageMark(context.messages.at(-1) as AgentMessage)!,
 			};
+			if (scenario.onMainRequest?.(mainRequests, harness) === "hang") {
+				if (options?.signal?.aborted) fail("aborted", "Request was aborted");
+				else
+					options?.signal?.addEventListener("abort", () => fail("aborted", "Request was aborted"), { once: true });
+				return stream;
+			}
 		} else {
 			summaryCalls++;
 			const outcome = scenario.summaries?.[summaryCalls - 1] ?? "answer";
 			if (outcome !== "answer") {
-				const fail = (reason: "aborted" | "error", errorMessage: string) =>
-					stream.push({
-						type: "error",
-						reason,
-						error: {
-							...fauxAssistantMessage("", { stopReason: reason, errorMessage }),
-							api: requestModel.api,
-							provider: requestModel.provider,
-							model: requestModel.id,
-						},
-					});
 				if (outcome === "error") setTimeout(() => fail("error", "400 bad request"), scenario.summaryDelayMs);
 				else
 					options?.signal?.addEventListener("abort", () => fail("aborted", "Request was aborted"), { once: true });
@@ -166,7 +184,7 @@ async function startScenario(scenario: Scenario): Promise<Run> {
 		return stream;
 	};
 
-	const compactions: Array<{ ms: number; precompacted: boolean }> = [];
+	const compactions: Array<{ ms: number; precompacted: boolean; path?: string }> = [];
 	let startedAt = 0;
 	harness.session.subscribe((event: AgentSessionEvent) => {
 		if (event.type === "compaction_start") {
@@ -174,8 +192,12 @@ async function startScenario(scenario: Scenario): Promise<Run> {
 			scenario.onCompactionStart?.(harness);
 		}
 		if (event.type === "compaction_end" && event.result) {
-			const details = event.result.details as { precompacted?: boolean } | undefined;
-			compactions.push({ ms: Date.now() - startedAt, precompacted: details?.precompacted === true });
+			const details = event.result.details as { precompacted?: boolean; path?: string } | undefined;
+			compactions.push({
+				ms: Date.now() - startedAt,
+				precompacted: details?.precompacted === true,
+				path: details?.path,
+			});
 		}
 	});
 
@@ -380,5 +402,292 @@ describe("AgentSession background precompaction", () => {
 		expect(run.compactions()[0].precompacted).toBe(true);
 		expect(run.notes()).toEqual([]);
 		expect(run.precompactUsage()).toEqual([]);
+	});
+
+	// 300k cap warms from 240k; 220k + two 20k tool results lands at ~260k inside the warm-up band.
+	const MANUAL_300K_BAND = {
+		contextWindow: 1_000_000,
+		maxTokens: 300_000,
+		promptChars: 880_000,
+		toolResultChars: 80_000,
+		runs: [2],
+		turnDelayMs: 20,
+		summaryDelayMs: 10,
+	};
+	// 350k cap warms from 280k; 260k + two 20k tool results lands at ~300k inside the warm-up band.
+	const MANUAL_350K_BAND = {
+		contextWindow: 1_000_000,
+		maxTokens: 350_000,
+		promptChars: 1_040_000,
+		toolResultChars: 80_000,
+		runs: [2],
+		turnDelayMs: 20,
+		summaryDelayMs: 10,
+	};
+	// 400k cap (default) warms from 320k; 300k + two 20k tool results lands at ~340k inside the warm-up band.
+	const MANUAL_400K_BAND = {
+		contextWindow: 1_000_000,
+		maxTokens: 400_000,
+		promptChars: 1_200_000,
+		toolResultChars: 80_000,
+		runs: [2],
+		turnDelayMs: 20,
+		summaryDelayMs: 10,
+	};
+	// 400k window caps at 360k (90%) and warms from 288k (80%); ~300k is already inside the warm-up band.
+	const MANUAL_400K_WINDOW_BAND = {
+		contextWindow: 400_000,
+		maxTokens: 400_000,
+		promptChars: 1_040_000,
+		toolResultChars: 80_000,
+		runs: [2],
+		turnDelayMs: 20,
+		summaryDelayMs: 10,
+	};
+
+	it.each([
+		{ name: "300k cap (~260k manual)", scenario: MANUAL_300K_BAND },
+		{ name: "350k cap (~300k manual)", scenario: MANUAL_350K_BAND },
+		{ name: "400k cap (~340k manual)", scenario: MANUAL_400K_BAND },
+		{ name: "400k window (~300k manual)", scenario: MANUAL_400K_WINDOW_BAND },
+		{ name: "272k window (~210k manual)", scenario: INSIDE_BAND },
+	])(
+		"reuses a finished background summary on manual compaction before the auto threshold ($name)",
+		async ({ scenario }) => {
+			const run = await startScenario(scenario);
+			await expect.poll(run.summaryCalls).toBe(1);
+			await new Promise((resolve) => setTimeout(resolve, 40));
+
+			const result = await run.harness.session.compact();
+
+			expect(run.compactions()).toHaveLength(1);
+			expect(run.compactions()[0].precompacted).toBe(true);
+			expect(run.compactions()[0].path).toBe("prefix");
+			expect(run.compactions()[0].ms).toBeLessThan(100);
+			expect(run.summaryCalls()).toBe(1);
+			expect(run.notes()).toEqual([]);
+			expect(run.precompactUsage()).toEqual([]);
+			expect(result.summary).toContain("Finish the long task.");
+			expect(run.harness.session.getLastAssistantText()).toBe("done");
+		},
+	);
+
+	it("uses synchronous prefix fast path (not chunked) when manually compacting below the 80% precompact line (400k cap at ~300k)", async () => {
+		const run = await startScenario({
+			contextWindow: 1_000_000,
+			maxTokens: 400_000,
+			promptChars: 1_040_000,
+			toolResultChars: 80_000,
+			runs: [2],
+			turnDelayMs: 20,
+			summaryDelayMs: 10,
+		});
+		// ~300k is below 400k * 0.8 = 320k, so background precompaction has not started.
+		expect(run.summaryCalls()).toBe(0);
+
+		const result = await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(false);
+		expect(run.compactions()[0].path).toBe("prefix");
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+		expect(result.summary).toContain("Finish the long task.");
+	});
+
+	it("reuses a background summary warmed at agent_end (no tool calls) on manual compaction", async () => {
+		const run = await startScenario({
+			contextWindow: 1_000_000,
+			maxTokens: 350_000,
+			promptChars: 1_040_000,
+			toolResultChars: 0,
+			runs: [0],
+			turnDelayMs: 20,
+			summaryDelayMs: 10,
+		});
+		// First turn (~260k) is still below the 280k precompaction line.
+		expect(run.summaryCalls()).toBe(0);
+
+		// Second turn pushes context to ~300k and warms the summary at agent_end.
+		await run.harness.session.prompt(`second turn ${"q".repeat(160_000)}`);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		const result = await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(true);
+		expect(run.compactions()[0].ms).toBeLessThan(100);
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+		expect(run.precompactUsage()).toEqual([]);
+		expect(result.summary).toContain("Finish the long task.");
+	});
+
+	it("waits for an in-flight background summary on manual compaction instead of starting a second request", async () => {
+		const run = await startScenario({ ...MANUAL_350K_BAND, summaryDelayMs: 220 });
+		await expect.poll(run.summaryCalls).toBe(1);
+
+		const result = await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(true);
+		expect(run.compactions()[0].ms).toBeGreaterThanOrEqual(80);
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+		expect(run.precompactUsage()).toEqual([]);
+		expect(result.summary).toContain("Finish the long task.");
+	});
+
+	it("reuses the warmed summary after extra turns inside the band and keeps post-anchor messages verbatim", async () => {
+		const run = await startScenario(MANUAL_350K_BAND);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		await run.harness.session.prompt("follow-up note that must stay verbatim");
+		const result = await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(true);
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+		expect(result.summary).toContain("Finish the long task.");
+		const keptTexts = run.harness.session.messages
+			.filter((m) => m.role === "user")
+			.map((m) =>
+				typeof m.content === "string" ? m.content : m.content.map((c) => ("text" in c ? c.text : "")).join(""),
+			);
+		expect(keptTexts.some((text) => text.includes("follow-up note that must stay verbatim"))).toBe(true);
+	});
+
+	it("treats whitespace-only custom instructions as empty and still reuses the background summary", async () => {
+		const run = await startScenario(MANUAL_350K_BAND);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		await run.harness.session.compact("   \n\t  ");
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(true);
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+	});
+
+	it("discards the background summary and runs fresh compaction when custom instructions are provided", async () => {
+		const run = await startScenario(MANUAL_350K_BAND);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		await run.harness.session.compact("Focus on the SQL migration steps");
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(false);
+		expect(run.summaryCalls()).toBe(2);
+		expect(run.notes()).toEqual(["precompact/discarded"]);
+		expect(run.precompactUsage()).toHaveLength(1);
+	});
+
+	it("preserves and reuses a background summary warmed between tool calls when manual compaction aborts a live turn", async () => {
+		let compactPromise: Promise<unknown> | undefined;
+		const run = await startScenario({
+			...INSIDE_BAND,
+			turnDelayMs: 60,
+			summaryDelayMs: 10,
+			onMainRequest: (requestNo, harness) => {
+				// Request 4 starts right after the 3rd tool result pushed context into the warm-up band.
+				if (requestNo !== 4) return;
+				setTimeout(() => {
+					compactPromise = harness.session.compact();
+				}, 40);
+				return "hang";
+			},
+		});
+
+		await expect.poll(() => compactPromise !== undefined).toBe(true);
+		await compactPromise;
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(true);
+		expect(run.summaryCalls()).toBe(1);
+		expect(run.notes()).toEqual([]);
+		expect(run.precompactUsage()).toEqual([]);
+	});
+
+	it("stops at once when the user aborts a manual compaction waiting on a hanging background summary", async () => {
+		const run = await startScenario({ ...MANUAL_350K_BAND, summaries: ["hang"] });
+		await expect.poll(run.summaryCalls).toBe(1);
+
+		let stoppedAt = 0;
+		const ends: Array<{ aborted: boolean; msAfterStop: number }> = [];
+		run.harness.session.subscribe((event) => {
+			if (event.type === "compaction_end") {
+				ends.push({ aborted: event.aborted, msAfterStop: Date.now() - stoppedAt });
+			}
+		});
+		setTimeout(() => {
+			stoppedAt = Date.now();
+			run.harness.session.abortCompaction();
+		}, 50);
+
+		await expect(run.harness.session.compact()).rejects.toThrow(/cancelled/i);
+		expect(ends[0].aborted).toBe(true);
+		expect(ends[0].msAfterStop).toBeLessThan(200);
+		expect(run.notes()).toEqual(["precompact/discarded"]);
+	});
+
+	it("falls back cleanly on manual compaction when a hanging background summary exceeds the shared time limit", async () => {
+		const run = await startScenario({ ...MANUAL_350K_BAND, summaries: ["hang"], fastLimitMs: 200 });
+		await expect.poll(run.summaryCalls).toBe(1);
+
+		await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(false);
+		expect(run.compactions()[0].ms).toBeGreaterThanOrEqual(190);
+		expect(run.compactions()[0].ms).toBeLessThan(600);
+		expect(run.notes()).toEqual(["precompact/timeout", "pi-default/timeout"]);
+	});
+
+	it("falls back to synchronous compaction on manual compact if a context_edit invalidates the warmed anchor", async () => {
+		const run = await startScenario(MANUAL_350K_BAND);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		const target = run.harness.sessionManager
+			.getBranch()
+			.find((entry) => entry.type === "message" && entry.message.role === "user")!;
+		run.harness.sessionManager.appendContextEdit(target.id, null);
+
+		await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(false);
+		expect(run.summaryCalls()).toBe(2);
+		expect(run.notes()).toEqual(["precompact/discarded"]);
+		expect(run.precompactUsage()).toHaveLength(1);
+	});
+
+	it("falls back to synchronous compaction on manual compact if the background summary already failed", async () => {
+		const run = await startScenario({ ...MANUAL_350K_BAND, summaries: ["error", "answer"] });
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		await run.harness.session.compact();
+
+		expect(run.compactions()).toHaveLength(1);
+		expect(run.compactions()[0].precompacted).toBe(false);
+		expect(run.summaryCalls()).toBe(2);
+		expect(run.notes()).toEqual(["precompact/error"]);
+	});
+
+	it("still cancels a warmed background summary when abort() is called directly", async () => {
+		const run = await startScenario(MANUAL_350K_BAND);
+		await expect.poll(run.summaryCalls).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		await run.harness.session.abort();
+
+		expect(run.notes()).toEqual(["precompact/discarded"]);
+		expect(run.precompactUsage()).toHaveLength(1);
 	});
 });

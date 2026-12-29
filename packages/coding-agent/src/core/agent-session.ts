@@ -2945,11 +2945,20 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		await this._abortOperation(false);
+	}
+
+	private async _abortOperation(preserveSpeculativeCompaction: boolean): Promise<void> {
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
 		this.abortRetry();
-		this.abortCompaction();
+		if (preserveSpeculativeCompaction) {
+			this._compactionAbortController?.abort();
+			this._autoCompactionAbortController?.abort();
+		} else {
+			this.abortCompaction();
+		}
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();
@@ -3254,7 +3263,11 @@ export class AgentSession {
 			const deadline = new AbortController();
 			const deadlineTimer = setTimeout(() => deadline.abort(), this._fastCompactionTimeLimitMs);
 			try {
-				if (reason === "threshold" && !customInstructions && this._speculativeCompaction) {
+				if (
+					(reason === "threshold" || reason === "manual") &&
+					!customInstructions?.trim() &&
+					this._speculativeCompaction
+				) {
 					const committed = await this._commitSpeculativeCompaction(
 						this._speculativeCompaction,
 						preparation,
@@ -3557,7 +3570,9 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		// Keep an already-warmed background summary when manual compaction has no custom instructions
+		// so it can commit directly instead of discarding the summary and re-summarizing from scratch.
+		await this._abortOperation(!customInstructions?.trim());
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
