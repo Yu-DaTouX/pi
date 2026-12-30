@@ -1,7 +1,23 @@
 // Host grants belong to one runtime and one request.
 // vitest: isolated (process-wide RPC binding)
+import { execFileSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import { acceptHostCodex, bindHostCodex, requestHostCodex } from "../src/core/host-codex.ts";
+
+test("only the RPC process owns the host channel, not shell or extension children", () => {
+	const probe = `
+		import { hostCodex } from "./src/core/host-codex.ts";
+		import { getShellEnv } from "./src/utils/shell.ts";
+		console.log(hostCodex, process.env.PI_RPC_HOST_CODEX, getShellEnv().PI_RPC_HOST_CODEX);
+	`;
+	const result = execFileSync(process.execPath, ["--input-type=module", "--eval", probe], {
+		cwd: new URL("../", import.meta.url),
+		encoding: "utf8",
+		env: { ...process.env, PI_RPC_HOST_CODEX: "1" },
+		windowsHide: true,
+	});
+	expect(result.trim()).toBe("true undefined undefined");
+});
 
 test("rejects unbound, denied and stale requests without returning a prior grant", async () => {
 	const runtime = {};

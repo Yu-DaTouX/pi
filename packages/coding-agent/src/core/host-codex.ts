@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 
 // The host selects the account. A marker, never the bearer, is visible to registry consumers.
 export const hostCodex = process.env.PI_RPC_HOST_CODEX === "1";
+// Child processes have no access to this RPC channel, even when launched by an extension.
+delete process.env.PI_RPC_HOST_CODEX;
 export const hostCodexProvider = "openai-codex";
 const pending = new Map<string, (access?: string) => void>();
 let owner: { runtime: object; sessionId: string; send: (event: object) => void } | undefined;
