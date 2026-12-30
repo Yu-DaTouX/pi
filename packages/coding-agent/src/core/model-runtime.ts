@@ -72,6 +72,7 @@ import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
+import { hostCodex, hostCodexProvider, requestHostCodex } from "./host-codex.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -718,7 +719,8 @@ export class ModelRuntime implements Models {
 		model: TModel;
 		options: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 	}> {
-		const provider = this.models.getProvider(model.provider);
+		const managed = hostCodex && model.provider === hostCodexProvider;
+		const provider = managed ? this.defaultBuiltins.get(model.provider) : this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
 		const resolution = await this.getAuth(model, {
 			apiKey: options?.apiKey,
@@ -730,6 +732,14 @@ export class ModelRuntime implements Models {
 		const { transformHeaders, ...rawProviderOptions } = options ?? {};
 		const providerOptions = rawProviderOptions as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 		const requestModel: TModel = resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model;
+		if (
+			managed &&
+			(requestModel.api !== "openai-codex-responses" ||
+				requestModel.baseUrl !== "https://chatgpt.com/backend-api" ||
+				("fetch" in providerOptions && providerOptions.fetch))
+		) {
+			throw new ModelsError("auth", "Host-managed ChatGPT requires the official transport");
+		}
 		const sessionId =
 			"sessionId" in providerOptions && typeof providerOptions.sessionId === "string"
 				? providerOptions.sessionId
@@ -748,7 +758,9 @@ export class ModelRuntime implements Models {
 			model: requestModel,
 			options: {
 				...providerOptions,
-				apiKey: providerOptions.apiKey ?? resolution.auth.apiKey,
+				apiKey: managed
+					? await requestHostCodex(this, options?.signal)
+					: (providerOptions.apiKey ?? resolution.auth.apiKey),
 				headers,
 				env,
 			} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>,

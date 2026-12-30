@@ -269,7 +269,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				throw new Error(`No API key for provider: ${model.provider}`);
 			}
 
-			const accountId = extractAccountId(apiKey);
+			const { accountId, principal } = extractCodexIdentity(apiKey);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
 				getDeclaredTools(normalizedContext.messages),
 				model.compat?.supportsOpenAIGrammarTools ?? false,
@@ -343,7 +343,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							httpTimeoutMs,
 							websocketConnectTimeoutMs,
 							cacheSessionId,
-							accountId,
+							principal,
 							grammarToolInputProperties,
 							options,
 						);
@@ -1659,14 +1659,18 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 // Auth & Headers
 // ============================================================================
 
-function extractAccountId(token: string): string {
+function extractCodexIdentity(token: string): { accountId: string; principal: string } {
 	try {
 		const parts = token.split(".");
 		if (parts.length !== 3) throw new Error("Invalid token");
 		const payload = JSON.parse(atob(parts[1]));
 		const accountId = payload?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
 		if (!accountId) throw new Error("No account ID in token");
-		return accountId;
+		const user = payload[JWT_CLAIM_PATH].chatgpt_user_id ?? payload[JWT_CLAIM_PATH].user_id ?? payload.sub;
+		// Workspace ids are shared by multiple users. Never continue another member's socket.
+		if (user) return { accountId, principal: `${accountId.length}:${accountId}:${user}` };
+		const crypto = typeof process !== "undefined" ? process.getBuiltinModule?.("node:crypto") : undefined;
+		return { accountId, principal: crypto?.createHash("sha256").update(token).digest("hex") ?? uuidv7() };
 	} catch {
 		throw new Error("Failed to extract accountId from token");
 	}

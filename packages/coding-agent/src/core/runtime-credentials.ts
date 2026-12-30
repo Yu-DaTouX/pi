@@ -1,5 +1,7 @@
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 
+import { hostCodex, hostCodexProvider } from "./host-codex.ts";
+
 /** Async credential store overlay for non-persistent runtime API keys. */
 export class RuntimeCredentials implements CredentialStore {
 	private readonly store: CredentialStore;
@@ -25,6 +27,9 @@ export class RuntimeCredentials implements CredentialStore {
 
 	async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
 		options?.signal?.throwIfAborted();
+		if (hostCodex && providerId === hostCodexProvider) {
+			return { type: "oauth", access: "host-managed", expires: Number.MAX_SAFE_INTEGER, refresh: "" };
+		}
 		const override = this.overrides.get(providerId);
 		return override ? { type: "api_key", key: override } : this.store.read(providerId, options);
 	}
@@ -35,6 +40,7 @@ export class RuntimeCredentials implements CredentialStore {
 		for (const providerId of this.overrides.keys()) {
 			entries.set(providerId, { providerId, type: "api_key" });
 		}
+		if (hostCodex) entries.set(hostCodexProvider, { providerId: hostCodexProvider, type: "oauth" });
 		return [...entries.values()];
 	}
 
@@ -43,6 +49,7 @@ export class RuntimeCredentials implements CredentialStore {
 		fn: (current: Credential | undefined) => Promise<Credential | undefined>,
 		options?: AuthOperationOptions,
 	): Promise<Credential | undefined> {
+		if (hostCodex && providerId === hostCodexProvider) return Promise.reject(new Error("Host-managed account"));
 		const modification = this.store.modify(providerId, fn, options);
 		const pending = modification.then(
 			() => undefined,
@@ -64,6 +71,7 @@ export class RuntimeCredentials implements CredentialStore {
 
 	async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
 		options?.signal?.throwIfAborted();
+		if (hostCodex && providerId === hostCodexProvider) throw new Error("Host-managed account");
 		await this.store.delete(providerId, options);
 		this.overrides.delete(providerId);
 	}
