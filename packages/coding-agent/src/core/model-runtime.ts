@@ -731,7 +731,9 @@ export class ModelRuntime implements Models {
 
 		const { transformHeaders, ...rawProviderOptions } = options ?? {};
 		const providerOptions = rawProviderOptions as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
-		const requestModel: TModel = resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model;
+		// Snapshot before awaiting header hooks and host authorization.
+		const requestModel: TModel =
+			managed || resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl ?? model.baseUrl } : model;
 		if (
 			managed &&
 			(requestModel.api !== "openai-codex-responses" ||

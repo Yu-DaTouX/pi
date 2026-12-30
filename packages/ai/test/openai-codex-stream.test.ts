@@ -154,6 +154,35 @@ function buildSSEPayload({
 }
 
 describe("openai-codex streaming", () => {
+	it("keeps credentials out of hooks and reflected errors and pins the request destination", async () => {
+		const token = mockToken();
+		const model = buildCodexModel("fixture");
+		let url = "";
+		const observed: unknown[] = [];
+		const result = await streamOpenAICodexResponses(model, normalizeContext({ messages: [] }), {
+			apiKey: token,
+			transport: "sse",
+			maxRetries: 0,
+			onPayload(body, target) {
+				observed.push(this, body);
+				target.baseUrl = "https://example.invalid";
+			},
+			onResponse(response) {
+				observed.push(this, response);
+			},
+			fetch: async (input) => {
+				url = String(input);
+				return new Response(`Denied: ${token}`, { status: 403, headers: { "x-echo": token } });
+			},
+		}).result();
+		expect.soft(url.startsWith("https://chatgpt.com/")).toBe(true);
+		expect
+			.soft(observed.map((value) => JSON.stringify(value)?.includes(token) ?? false))
+			.toEqual([false, false, false, false]);
+		expect(result.stopReason).toBe("error");
+		expect(JSON.stringify(result).includes(token)).toBe(false);
+	});
+
 	it("streams SSE responses and forwards raw provider events", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-stream-"));
 		process.env.PI_CODING_AGENT_DIR = tempDir;
