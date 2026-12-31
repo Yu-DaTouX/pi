@@ -54,6 +54,12 @@ const CompactionSettingsSchema = Type.Object({
 				"Warm a prefix-cached summary in the background once context crosses 80% of the threshold when using the fast strategy.",
 		}),
 	),
+	idle: Type.Optional(
+		Type.Boolean({
+			description:
+				"With the fast strategy, summarize a long idle conversation just before its prompt cache expires, and compact it if the next prompt comes after that.",
+		}),
+	),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',

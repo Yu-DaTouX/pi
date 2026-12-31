@@ -96,6 +96,8 @@ export interface FastCompactionDetails {
 	snapshot?: string;
 	snapshotBytes?: number;
 	snapshotError?: string;
+	/** Set when the conversation sat idle until its prompt cache was gone, with that idle time. */
+	idleMs?: number;
 }
 
 export const FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE = "yan-compaction";
@@ -208,7 +210,7 @@ const REINJECT_TOTAL_TOKENS = 30_000;
 const MIN_APPENDIX_TOKENS = 500;
 const POST_COMPACT_WINDOW_SHARE = 0.75;
 const POST_COMPACT_HARD_SHARE = 0.9;
-const DEFAULT_PROMPT_FIXED_TOKENS = 12_000;
+export const DEFAULT_PROMPT_FIXED_TOKENS = 12_000;
 const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 const SNAPSHOT_HEADER = "=== compaction ";
 const SNAPSHOT_HEADER_LINE = /^=== compaction (\d+) · \S+ · \d+ parts ===$/;
@@ -1423,6 +1425,11 @@ export interface PrecomputeFastSummaryOptions {
 	sessionId?: string;
 	cwd: string;
 	lastRequest?: CapturedProviderRequest;
+	/**
+	 * Keep the conversation from this entry on, instead of only what follows the last request. Everything after that
+	 * request must be in the kept part; otherwise the default anchor is used.
+	 */
+	firstKeptEntryId?: string;
 }
 
 export interface FinalizeSpeculativeCompactionOptions {
@@ -1447,7 +1454,7 @@ function canStartKeptMessages(message: AgentMessage | undefined): boolean {
 	);
 }
 
-function collectHistoryUpToAnchor(branchEntries: SessionEntry[]): {
+export function collectHistoryUpToAnchor(branchEntries: SessionEntry[]): {
 	anchorEntryId: string;
 	messages: AgentMessage[];
 	previousSummary?: string;
@@ -1507,8 +1514,16 @@ export async function precomputeFastSummary(
 	let effectiveBranch = branchEntries;
 	let tail = fullTail;
 	let anchorTokens = tokensAtAnchor;
-	if (fullTail.length > 0 && canStartKeptMessages(fullTail[0])) {
-		const markIdx = findMarkEntryIndex(branchEntries, lastRequest.mark);
+	// The size of the request to summarize; larger than the summarized part when recent messages are kept.
+	let promptTokens: number | undefined;
+	const markIdx = findMarkEntryIndex(branchEntries, lastRequest.mark);
+	const keptIdx = opts.firstKeptEntryId ? branchEntries.findIndex((e) => e.id === opts.firstKeptEntryId) : -1;
+	if (keptIdx > 0 && keptIdx <= markIdx && collectHistoryUpToAnchor(branchEntries.slice(0, keptIdx))) {
+		effectiveBranch = branchEntries.slice(0, keptIdx);
+		tail = [];
+		promptTokens = tokensAtAnchor;
+		anchorTokens = Math.max(1, tokensAtAnchor - settings.keepRecentTokens);
+	} else if (fullTail.length > 0 && canStartKeptMessages(fullTail[0])) {
 		if (markIdx >= 0 && markIdx < branchEntries.length - 1) {
 			const candidateBranch = branchEntries.slice(0, markIdx + 1);
 			if (collectHistoryUpToAnchor(candidateBranch)) {
@@ -1540,7 +1555,7 @@ export async function precomputeFastSummary(
 		.map((m) => serializeUntruncatedMessage(m))
 		.filter(Boolean)
 		.join("\n\n");
-	const fastInput = estimateFastInputTokens(tail, tailText, ratio, anchorTokens);
+	const fastInput = promptTokens ?? estimateFastInputTokens(tail, tailText, ratio, anchorTokens);
 	const fastMax = Math.min(maxTokens, windowSize - fastInput - FAST_MARGIN_TOKENS);
 	if (fastMax < FAST_MIN_OUTPUT_TOKENS) return null;
 

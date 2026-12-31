@@ -129,6 +129,8 @@ export interface CompactionSettings {
 	reinjectFiles?: boolean;
 	historySnapshot?: boolean;
 	precompact?: boolean;
+	/** Prepare a summary while an idle conversation is still cached, and use it once the cache is gone. */
+	idle?: boolean;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {

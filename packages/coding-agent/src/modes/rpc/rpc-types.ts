@@ -8,6 +8,7 @@
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model, Usage } from "@earendil-works/pi-ai";
 import type {
+	IdleCompactionStatus,
 	PromptDisposition,
 	QueuedInputDisposition,
 	SessionStats,
@@ -137,6 +138,7 @@ export type RpcCommand =
 	// Compaction
 	| { id?: string; type: "compact"; customInstructions?: string }
 	| { id?: string; type: "set_auto_compaction"; enabled: boolean }
+	| { id?: string; type: "prepare_idle_compaction" }
 	| {
 			id?: string;
 			type: "set_runtime_config";
@@ -228,6 +230,8 @@ export interface RpcSessionState {
 	sessionId: string;
 	sessionName?: string;
 	autoCompactionEnabled: boolean;
+	/** An idle summary could still be prepared from the provider's cache, or is being prepared. */
+	idleCompactionPending: boolean;
 	messageCount: number;
 	pendingMessageCount: number;
 }
@@ -318,6 +322,13 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "prepare_idle_compaction";
+			success: true;
+			data: { status: IdleCompactionStatus };
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "set_runtime_config";
 			success: true;
 			data: {
@@ -332,6 +343,7 @@ export type RpcResponse =
 						strategy?: "classic" | "fast";
 						reinjectFiles?: boolean;
 						historySnapshot?: boolean;
+						idle?: boolean;
 					};
 				};
 				pendingModelSwitch: TurnModelOverride | null;
@@ -355,6 +367,7 @@ export type RpcResponse =
 						strategy?: "classic" | "fast";
 						reinjectFiles?: boolean;
 						historySnapshot?: boolean;
+						idle?: boolean;
 					};
 				};
 				pendingModelSwitch: TurnModelOverride | null;

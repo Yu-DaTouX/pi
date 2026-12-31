@@ -266,7 +266,7 @@ describe("native RPC session and host commands", () => {
 		const image = { type: "image" as const, data: "A".repeat(4_000), mimeType: "image/png" };
 		const u1 = sm.appendMessage({ role: "user", content: [image], timestamp: 1 });
 		const summary = "summary ".repeat(400);
-		const k1 = sm.appendCompaction(summary, u1, 80_000);
+		const k1 = sm.appendCompaction(summary, u1, 80_000, { readFiles: ["a.ts"], idleMs: 7_200_000 });
 		const a1 = sm.appendMessage(makeAssistant("not part of the compaction view"));
 		const full = await sendRpc({ type: "get_entries" });
 		expect(full).toMatchObject({ data: { entries: [{ message: { content: [image] } }, { id: k1 }, { id: a1 }] } });
@@ -277,7 +277,13 @@ describe("native RPC session and host commands", () => {
 		const history = await sendRpc({ type: "get_entries", view: "compaction", since: u1 });
 		expect(history.data).toEqual({
 			entries: [
-				expect.objectContaining({ id: k1, parentId: u1, summary, tokensBefore: 80_000 }),
+				expect.objectContaining({
+					id: k1,
+					parentId: u1,
+					summary,
+					tokensBefore: 80_000,
+					details: { idleMs: 7_200_000 },
+				}),
 				expect.objectContaining({
 					id: a1,
 					message: { role: "assistant", stopReason: "stop", usage: { input: 10, cacheRead: 0, cacheWrite: 0 } },
@@ -320,6 +326,19 @@ describe("native RPC session and host commands", () => {
 			expect(turn).toMatchObject({ message: { role: "assistant" }, toolResults: [] });
 			expect(end).toMatchObject({ messages: expect.any(Array), willRetry: false });
 		}
+	});
+
+	it("reports and prepares idle compaction", async () => {
+		const { session } = await startFixtureRpc();
+		expect(await sendRpc({ type: "get_state" })).toMatchObject({ data: { idleCompactionPending: false } });
+		expect(await sendRpc({ type: "prepare_idle_compaction" })).toMatchObject({
+			success: true,
+			data: { status: "skipped" },
+		});
+		vi.spyOn(session, "idleCompactionPending", "get").mockReturnValue(true);
+		vi.spyOn(session, "prepareIdleCompaction").mockResolvedValue("ready");
+		expect(await sendRpc({ type: "get_state" })).toMatchObject({ data: { idleCompactionPending: true } });
+		expect(await sendRpc({ type: "prepare_idle_compaction" })).toMatchObject({ data: { status: "ready" } });
 	});
 
 	it("supports scoped models, project trust, and model_select stdout events", async () => {

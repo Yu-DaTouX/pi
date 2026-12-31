@@ -70,18 +70,33 @@ import {
 	type CapturedProviderRequest,
 	type CompactionPreparation,
 	type CompactionResult,
+	type CompactionSettings,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	createIdleSummaryData,
 	estimateContextTokens,
+	estimateIdleCompactionFreedTokens,
 	estimateProjectedContextTokens,
 	estimateTokens,
 	FAST_COMPACTION_DIAGNOSTIC_ENTRY_TYPE,
+	type FastCompactionDetails,
 	fastCompact,
 	fastCompactionFailureInfo,
 	finalizeSpeculativeCompaction,
+	findSavedIdleSummary,
 	generateBranchSummary,
+	getIdleSummaryDelayMs,
+	getLastCacheUseAt,
+	getPromptCacheLifetime,
+	IDLE_COMPACTION_MIN_FREED_TOKENS,
+	IDLE_COMPACTION_MIN_TOKENS,
+	IDLE_SUMMARY_ENTRY_TYPE,
+	IDLE_SUMMARY_MAX_GROWTH_TOKENS,
+	IDLE_SUMMARY_USAGE_KIND,
+	idleSummaryMissedCache,
 	isFastCompactionAbortError,
+	type PromptCacheLifetime,
 	precomputeFastSummary,
 	prepareCompaction,
 	type SpeculativeCompactionArtifact,
@@ -232,7 +247,7 @@ export type AgentSessionEvent =
 			steering: readonly string[];
 			followUp: readonly string[];
 	  }
-	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
+	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" | "idle" }
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
@@ -250,7 +265,7 @@ export type AgentSessionEvent =
 	  }
 	| {
 			type: "compaction_end";
-			reason: "manual" | "threshold" | "overflow";
+			reason: "manual" | "threshold" | "overflow" | "idle";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -356,6 +371,7 @@ export type PromptDisposition = QueuedInputDisposition | "started";
 /** A compaction summary being prepared, or ready, in the background. */
 interface SpeculativeCompaction {
 	anchorEntryId: string;
+	/** Context size when the summary was started. */
 	tokensAtAnchor: number;
 	model: Model<any>;
 	startedAt: number;
@@ -364,7 +380,12 @@ interface SpeculativeCompaction {
 	/** Set while `state` is "ready". */
 	artifact?: SpeculativeCompactionArtifact;
 	promise: Promise<SpeculativeCompactionArtifact | null>;
+	/** The summary and its usage are in the session file; dropping it from memory leaves nothing to record. */
+	saved: boolean;
 }
+
+/** What `prepareIdleCompaction()` did: a summary is ready, none applies to this session now, or preparing one failed. */
+export type IdleCompactionStatus = "ready" | "skipped" | "failed";
 
 /** Per-turn or deferred model / thinking override. */
 export interface TurnModelOverride {
@@ -525,6 +546,11 @@ export class AgentSession {
 	/** Covers the slowest summaries seen in practice (75 s for one request) with room for a second stage. */
 	private _fastCompactionTimeLimitMs = 180_000;
 	private _speculativeCompaction: SpeculativeCompaction | undefined = undefined;
+	private _idleCompactionTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Until when an idle summary can still be prepared from the cache; undefined when none is due. */
+	private _idleSummaryDeadline: number | undefined;
+	/** `getLastCacheUseAt()` of the last attempt, so a failed one is not repeated before the next request. */
+	private _idleSummaryAttemptedFor: number | undefined;
 	private _disposed = false;
 
 	// Branch summarization state
@@ -619,7 +645,10 @@ export class AgentSession {
 		this._modelRuntime = config.modelRuntime;
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer) {
-			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
+			this._cacheWarmer.onWarmed = (entry) => {
+				this._emit({ type: "entry_appended", entry });
+				this._scheduleIdleCompaction();
+			};
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
 		this._lastProviderRequestRef = config.lastProviderRequestRef;
@@ -1285,6 +1314,7 @@ export class AgentSession {
 		if (this.pendingMessageCount === 0 && this._pendingModelSwitch) {
 			await this._consumePendingModelSwitch();
 		}
+		this._scheduleIdleCompaction();
 		this._isEmittingAgentSettled = true;
 		try {
 			const aborted = this._agentRunAbortRequested;
@@ -1651,6 +1681,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._disposed = true;
+		this._unscheduleIdleCompaction();
 		this._cancelSpeculativeCompaction("session closed");
 		try {
 			this.abortRetry();
@@ -2216,6 +2247,7 @@ export class AgentSession {
 		const lastAssistant = this._findLastAssistantMessage();
 		if (lastAssistant) {
 			await this._checkCompaction(lastAssistant, false);
+			await this._compactAfterCacheExpired();
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
@@ -3263,6 +3295,9 @@ export class AgentSession {
 			const deadline = new AbortController();
 			const deadlineTimer = setTimeout(() => deadline.abort(), this._fastCompactionTimeLimitMs);
 			try {
+				if ((reason === "threshold" || reason === "manual") && !customInstructions?.trim()) {
+					this._restoreIdleSummary(branchEntries, request.model);
+				}
 				if (
 					(reason === "threshold" || reason === "manual") &&
 					!customInstructions?.trim() &&
@@ -3396,6 +3431,8 @@ export class AgentSession {
 				this._discardSpeculativeCompaction(spec, "discarded", why);
 			}
 		}
+		// The usage of a saved summary was counted when it was saved.
+		if (committed && spec.saved) committed.usage = undefined;
 		return committed ?? undefined;
 	}
 
@@ -3417,6 +3454,7 @@ export class AgentSession {
 		spec.state = "ended";
 		spec.artifact = undefined;
 		spec.abortController.abort();
+		if (spec.saved) return;
 		this._recordPrecompaction(spec, category, message, usage);
 	}
 
@@ -3459,14 +3497,7 @@ export class AgentSession {
 
 		const settings = this.settingsManager.getCompactionSettings(model);
 		if (!settings.enabled || settings.strategy !== "fast" || settings.precompact === false) return;
-
-		const now = Date.now();
-		if (
-			this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
-			now - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS
-		) {
-			return;
-		}
+		if (this._fastCompactionPaused()) return;
 
 		const anchorEntryId = branchEntries.at(-1)?.id;
 		if (!anchorEntryId) return;
@@ -3478,14 +3509,45 @@ export class AgentSession {
 			const anchorValid =
 				anchorIdx >= 0 &&
 				!branchEntries.slice(anchorIdx + 1).some((e) => e.type === "compaction" || e.type === "context_edit");
-			const threshold = Math.max(1, (model.contextWindow ?? 0) - settings.reserveTokens);
-			const effectiveLimit = settings.maxTokens ? Math.min(threshold, settings.maxTokens) : threshold;
-			if (anchorValid && tokensAtAnchor - existing.tokensAtAnchor < Math.floor(effectiveLimit * 0.25)) {
-				return;
-			}
+			if (anchorValid && !this._outgrewSummary(existing.tokensAtAnchor, tokensAtAnchor, model, settings)) return;
 			this._cancelSpeculativeCompaction("replaced by a newer summary");
 		}
+		this._startSpeculativeCompaction(model, lastRequest, settings, branchEntries, anchorEntryId, tokensAtAnchor);
+	}
 
+	/** Whether repeated failures have paused the fast compaction stages. */
+	private _fastCompactionPaused(): boolean {
+		return (
+			this._fastCompactionFailures >= AgentSession.FAST_COMPACTION_MAX_CONSECUTIVE_FAILURES &&
+			Date.now() - this._fastCompactionLastFailureAt < AgentSession.FAST_COMPACTION_CIRCUIT_RETRY_MS
+		);
+	}
+
+	/** Whether the context grew so much since a summary was prepared that a new one should replace it. */
+	private _outgrewSummary(
+		summaryContextTokens: number,
+		contextTokens: number,
+		model: Model<any>,
+		settings: CompactionSettings,
+	): boolean {
+		const threshold = Math.max(1, (model.contextWindow ?? 0) - settings.reserveTokens);
+		const effectiveLimit = settings.maxTokens ? Math.min(threshold, settings.maxTokens) : threshold;
+		return contextTokens - summaryContextTokens >= Math.floor(effectiveLimit * 0.25);
+	}
+
+	/**
+	 * Request a summary in the background. With `firstKeptEntryId` it is for an idle session: the conversation from that
+	 * entry on stays verbatim, and the finished summary is saved in the session.
+	 */
+	private _startSpeculativeCompaction(
+		model: Model<any>,
+		lastRequest: CapturedProviderRequest,
+		settings: CompactionSettings,
+		branchEntries: SessionEntry[],
+		anchorEntryId: string,
+		contextTokens: number,
+		firstKeptEntryId?: string,
+	): SpeculativeCompaction {
 		const abortController = new AbortController();
 		const branchSnapshot = [...branchEntries];
 		const requestSnapshot: CapturedProviderRequest = { ...lastRequest };
@@ -3496,7 +3558,7 @@ export class AgentSession {
 				const artifact = await precomputeFastSummary({
 					branchEntries: branchSnapshot,
 					settings,
-					tokensAtAnchor,
+					tokensAtAnchor: contextTokens,
 					model: request.model,
 					apiKey: request.apiKey,
 					headers: request.headers,
@@ -3508,9 +3570,11 @@ export class AgentSession {
 					sessionId: this.sessionId,
 					cwd: this._cwd,
 					lastRequest: requestSnapshot,
+					...(firstKeptEntryId !== undefined ? { firstKeptEntryId } : {}),
 				});
 				spec.state = artifact ? "ready" : "ended";
 				spec.artifact = artifact ?? undefined;
+				if (firstKeptEntryId !== undefined) this._saveIdleSummary(spec);
 				return artifact;
 			} catch (error) {
 				// A discarded summary was recorded when it was discarded. Adding an entry for it now could
@@ -3524,15 +3588,265 @@ export class AgentSession {
 		};
 		const spec: SpeculativeCompaction = {
 			anchorEntryId,
-			tokensAtAnchor,
+			tokensAtAnchor: contextTokens,
 			model,
-			startedAt: now,
+			startedAt: Date.now(),
 			abortController,
 			state: "running",
 			promise: Promise.resolve(null),
+			saved: false,
 		};
 		this._speculativeCompaction = spec;
 		spec.promise = run();
+		return spec;
+	}
+
+	/** Whether an idle summary could still be prepared from the provider's cache, or is being prepared. */
+	get idleCompactionPending(): boolean {
+		if (this._speculativeCompaction?.state === "running") return this.isIdle;
+		return this._idleSummaryDeadline !== undefined && Date.now() < this._idleSummaryDeadline && this.isIdle;
+	}
+
+	private _unscheduleIdleCompaction(): void {
+		clearTimeout(this._idleCompactionTimer);
+		this._idleCompactionTimer = undefined;
+		this._idleSummaryDeadline = undefined;
+	}
+
+	/** Have a summary prepared shortly before the provider forgets this conversation, unless something happens first. */
+	private _scheduleIdleCompaction(): void {
+		this._unscheduleIdleCompaction();
+		const candidate = this._findIdleCompactionCandidate();
+		if (!candidate) return;
+		const { cacheUsedAt, lifetime } = candidate;
+		this._idleSummaryDeadline = cacheUsedAt + lifetime.hotMs;
+		const delay = cacheUsedAt + getIdleSummaryDelayMs(lifetime) - Date.now();
+		this._idleCompactionTimer = setTimeout(
+			() => {
+				// A cache refresh in flight keeps the conversation cached and schedules this again.
+				if (this._cacheWarmer?.status.state === "refreshing") return;
+				void this.prepareIdleCompaction();
+			},
+			Math.max(0, delay),
+		);
+		this._idleCompactionTimer.unref?.();
+	}
+
+	/** Everything needed to prepare a summary now; undefined when this session should be left alone. */
+	private _findIdleCompactionCandidate():
+		| {
+				model: Model<any>;
+				lastRequest: CapturedProviderRequest;
+				settings: CompactionSettings;
+				branch: SessionEntry[];
+				contextTokens: number;
+				firstKeptEntryId: string;
+				cacheUsedAt: number;
+				lifetime: PromptCacheLifetime;
+		  }
+		| undefined {
+		const model = this.model;
+		const lastRequest = this._lastProviderRequestRef?.current;
+		if (this._disposed || !this.isIdle || this.pendingMessageCount > 0) return undefined;
+		if (!model || isVirtualModel(model) || !lastRequest) return undefined;
+		if (lastRequest.provider !== model.provider || lastRequest.modelId !== model.id) return undefined;
+		const settings = this._idleCompactionSettings(model);
+		const lifetime = settings && this._promptCacheLifetime(model);
+		if (!settings || !lifetime || this._fastCompactionPaused()) return undefined;
+
+		const branch = this.sessionManager.getBranch();
+		const cacheUsedAt = getLastCacheUseAt(branch, model);
+		if (cacheUsedAt === undefined || Date.now() >= cacheUsedAt + lifetime.hotMs) return undefined;
+		if (cacheUsedAt === this._idleSummaryAttemptedFor || idleSummaryMissedCache(branch, model)) return undefined;
+		const projection = this.sessionManager.buildSessionProjection(branch);
+		const contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+		if (contextTokens < IDLE_COMPACTION_MIN_TOKENS) return undefined;
+		this._restoreIdleSummary(branch, model);
+		const existing = this._speculativeCompaction;
+		if (existing?.saved && contextTokens - existing.tokensAtAnchor < IDLE_SUMMARY_MAX_GROWTH_TOKENS) return undefined;
+		const firstKeptEntryId = prepareCompaction(branch, settings)?.firstKeptEntryId;
+		if (!firstKeptEntryId) return undefined;
+		const freedTokens = estimateIdleCompactionFreedTokens(
+			branch,
+			projection,
+			firstKeptEntryId,
+			contextTokens,
+			lastRequest,
+		);
+		if (freedTokens < IDLE_COMPACTION_MIN_FREED_TOKENS) return undefined;
+		return { model, lastRequest, settings, branch, contextTokens, firstKeptEntryId, cacheUsedAt, lifetime };
+	}
+
+	/** The compaction settings when idle compaction is on for `model`. */
+	private _idleCompactionSettings(model: Model<any>): CompactionSettings | undefined {
+		const settings = this.settingsManager.getCompactionSettings(model);
+		return settings.enabled && settings.strategy === "fast" && settings.idle ? settings : undefined;
+	}
+
+	private _promptCacheLifetime(model: Model<any>): PromptCacheLifetime | undefined {
+		return getPromptCacheLifetime(model, this._providerProtocol?.resolveCacheRetention(model));
+	}
+
+	/**
+	 * Prepare the summary an idle session falls back to once its prompt cache is gone, without waiting for the last
+	 * moment. Hosts call this before they stop an idle session or when the user leaves. Skips sessions that are busy,
+	 * short, no longer cached, or already prepared.
+	 */
+	async prepareIdleCompaction(): Promise<IdleCompactionStatus> {
+		if (this.isIdle && this._speculativeCompaction?.state === "running") await this._speculativeCompaction.promise;
+		const candidate = this._findIdleCompactionCandidate();
+		const existing = this._speculativeCompaction;
+		if (!candidate) return existing?.saved ? "ready" : "skipped";
+		this._unscheduleIdleCompaction();
+		this._idleSummaryAttemptedFor = candidate.cacheUsedAt;
+		const { model, lastRequest, settings, branch, contextTokens, firstKeptEntryId } = candidate;
+		// A summary warmed near the compaction threshold serves an idle session as well.
+		if (
+			existing?.state === "ready" &&
+			!existing.saved &&
+			contextTokens - existing.tokensAtAnchor < IDLE_SUMMARY_MAX_GROWTH_TOKENS
+		) {
+			this._saveIdleSummary(existing);
+			return "ready";
+		}
+		this._cancelSpeculativeCompaction("replaced by a newer summary");
+		const anchorEntryId = branch[branch.length - 1].id;
+		const spec = this._startSpeculativeCompaction(
+			model,
+			lastRequest,
+			settings,
+			branch,
+			anchorEntryId,
+			contextTokens,
+			firstKeptEntryId,
+		);
+		return (await spec.promise) ? "ready" : "failed";
+	}
+
+	/** Write a finished summary and its usage to the session, where a later process finds it. */
+	private _saveIdleSummary(spec: SpeculativeCompaction): void {
+		if (spec.saved || spec.state !== "ready" || !spec.artifact) return;
+		// Appending would bring back the file of a session that was deleted meanwhile.
+		if (this._disposed || (this.sessionFile && !existsSync(this.sessionFile))) return;
+		const entries: SessionEntry[] = [];
+		try {
+			const data = createIdleSummaryData(spec.artifact, spec.tokensAtAnchor, spec.startedAt);
+			const entry = this.sessionManager.getEntry(
+				this.sessionManager.appendCustomEntry(IDLE_SUMMARY_ENTRY_TYPE, data),
+			);
+			if (entry) entries.push(entry);
+			spec.saved = true;
+			const usage = spec.artifact.usage;
+			if (usage) {
+				const { provider, id } = spec.model;
+				entries.push(this.sessionManager.appendUsage(IDLE_SUMMARY_USAGE_KIND, provider, id, usage));
+			}
+		} catch {
+			// The session file could not be written; the next message append reports that.
+		}
+		for (const entry of entries) this._emit({ type: "entry_appended", entry });
+	}
+
+	/** Load the summary an earlier process saved in the session, unless this one already has a summary. */
+	private _restoreIdleSummary(branch: SessionEntry[], model: Model<any>): void {
+		if (this._speculativeCompaction || !this._idleCompactionSettings(model)) return;
+		const restored = findSavedIdleSummary(branch, model);
+		if (!restored) return;
+		const { artifact, contextTokens } = restored;
+		this._speculativeCompaction = {
+			anchorEntryId: artifact.anchorEntryId,
+			tokensAtAnchor: contextTokens,
+			model,
+			startedAt: artifact.createdAt,
+			abortController: new AbortController(),
+			state: "ready",
+			artifact,
+			promise: Promise.resolve(artifact),
+			saved: true,
+		};
+	}
+
+	/**
+	 * Before a prompt: when the provider no longer has this conversation cached, the whole context would be billed again
+	 * at full price. Replace it by the summary prepared while it was cached. Without one the full context goes out, since
+	 * summarizing now would pay that price as well.
+	 */
+	private async _compactAfterCacheExpired(): Promise<void> {
+		const model = this.model;
+		if (!model || isVirtualModel(model)) return;
+		const settings = this._idleCompactionSettings(model);
+		const lifetime = settings && this._promptCacheLifetime(model);
+		if (!settings || !lifetime) return;
+		const branch = this.sessionManager.getBranch();
+		const cacheUsedAt = getLastCacheUseAt(branch, model);
+		if (cacheUsedAt === undefined || Date.now() - cacheUsedAt < lifetime.coldMs) return;
+		this._restoreIdleSummary(branch, model);
+		const spec = this._speculativeCompaction;
+		if (spec?.state !== "ready") return;
+		const preparation = prepareCompaction(branch, settings);
+		if (!preparation) return;
+
+		const abortController = new AbortController();
+		this._autoCompactionAbortController = abortController;
+		const { signal } = abortController;
+		try {
+			if (this._extensionRunner.hasHandlers("session_before_compact")) {
+				const extensionResult = (await this._extensionRunner.emit({
+					type: "session_before_compact",
+					preparation,
+					branchEntries: branch,
+					customInstructions: undefined,
+					reason: "idle",
+					willRetry: false,
+					signal,
+				})) as SessionBeforeCompactResult | undefined;
+				// An extension that compacts by itself would summarize at full price now.
+				if (extensionResult?.cancel || extensionResult?.compaction) return;
+			}
+			const committed = await this._commitSpeculativeCompaction(spec, preparation, branch, model, signal, signal);
+			if (!committed) return;
+			this._emit({ type: "compaction_start", reason: "idle" });
+			const lastMessage = branch.findLast((entry) => entry.type === "message");
+			const details = {
+				...(committed.details as FastCompactionDetails),
+				...(lastMessage ? { idleMs: Date.now() - Date.parse(lastMessage.timestamp) } : {}),
+			};
+			const { summary, firstKeptEntryId, tokensBefore, usage } = committed;
+			const entryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				false,
+				usage,
+			);
+			this._finalizeBuiltInCompactionState(false);
+			const estimatedTokensAfter = estimateMessagesTokens(this._refreshFinalizedContext());
+			const compactionEntry = this.sessionManager.getEntry(entryId);
+			if (compactionEntry?.type === "compaction") {
+				await this._extensionRunner.emit({
+					type: "session_compact",
+					compactionEntry,
+					fromExtension: false,
+					reason: "idle",
+					willRetry: false,
+				});
+			}
+			const result: CompactionResult = {
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				estimatedTokensAfter,
+				usage,
+				details,
+			};
+			this._emit({ type: "compaction_end", reason: "idle", result, aborted: false, willRetry: false });
+		} catch {
+			// The prompt goes out with the full context, as it would without a summary.
+		} finally {
+			if (this._autoCompactionAbortController === abortController) this._autoCompactionAbortController = undefined;
+			this._resolveIdleWaitIfIdle();
+		}
 	}
 
 	private _finalizeBuiltInCompactionState(fromExtension: boolean): void {
@@ -4081,6 +4395,7 @@ export class AgentSession {
 		if (effective.strategy !== "fast" || effective.precompact === false) {
 			this._cancelSpeculativeCompaction("precompaction turned off");
 		}
+		if (patch === null || patch.idle !== undefined) this._scheduleIdleCompaction();
 		if (this._lastProviderRequestRef && this.settingsManager.getCompactionStrategy() !== "fast") {
 			this._lastProviderRequestRef.current = undefined;
 		}

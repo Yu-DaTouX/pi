@@ -283,6 +283,7 @@ export interface RuntimeCompactionOverrides {
 	reinjectFiles?: boolean;
 	historySnapshot?: boolean;
 	precompact?: boolean;
+	idle?: boolean;
 }
 
 function readEnvCompactionOverrides(): RuntimeCompactionOverrides {
@@ -322,6 +323,12 @@ function readEnvCompactionOverrides(): RuntimeCompactionOverrides {
 		overrides.precompact = false;
 	} else if (rawPrecompact === "1" || rawPrecompact === "true") {
 		overrides.precompact = true;
+	}
+	const rawIdle = process.env.PI_COMPACTION_IDLE?.trim();
+	if (rawIdle === "0" || rawIdle === "false") {
+		overrides.idle = false;
+	} else if (rawIdle === "1" || rawIdle === "true") {
+		overrides.idle = true;
 	}
 	return overrides;
 }
@@ -975,6 +982,7 @@ export class SettingsManager {
 		if (patch.reinjectFiles !== undefined) next.reinjectFiles = patch.reinjectFiles;
 		if (patch.historySnapshot !== undefined) next.historySnapshot = patch.historySnapshot;
 		if (patch.precompact !== undefined) next.precompact = patch.precompact;
+		if (patch.idle !== undefined) next.idle = patch.idle;
 		this.runtimeCompactionOverrides = next;
 	}
 
@@ -1033,6 +1041,7 @@ export class SettingsManager {
 		reinjectFiles?: boolean;
 		historySnapshot?: boolean;
 		precompact?: boolean;
+		idle?: boolean;
 	} {
 		const compaction = this.settings.compaction;
 		const maxTokens =
@@ -1056,6 +1065,7 @@ export class SettingsManager {
 		const reinjectFiles = this.runtimeCompactionOverrides.reinjectFiles ?? compaction?.reinjectFiles;
 		const historySnapshot = this.runtimeCompactionOverrides.historySnapshot ?? compaction?.historySnapshot;
 		const precompact = this.runtimeCompactionOverrides.precompact ?? compaction?.precompact;
+		const idle = this.runtimeCompactionOverrides.idle ?? compaction?.idle;
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(model),
@@ -1066,6 +1076,7 @@ export class SettingsManager {
 			...(reinjectFiles !== undefined ? { reinjectFiles } : {}),
 			...(historySnapshot !== undefined ? { historySnapshot } : {}),
 			...(precompact !== undefined ? { precompact } : {}),
+			...(idle !== undefined ? { idle } : {}),
 		};
 	}
 

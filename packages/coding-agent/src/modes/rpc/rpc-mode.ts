@@ -16,6 +16,7 @@ import type { Message, Usage } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { supportsCodexUltrafast } from "../../core/codex-ultrafast.ts";
+import type { FastCompactionDetails } from "../../core/compaction/index.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -127,7 +128,15 @@ function slimEntryForTree(entry: SessionEntry, maxChars: number): RpcProjectedEn
 function compactionHistoryEntry(entry: SessionEntry): RpcProjectedEntry {
 	const { type, id, parentId, timestamp } = entry;
 	const base = { type, id, parentId, timestamp };
-	if (entry.type === "compaction") return { ...base, summary: entry.summary, tokensBefore: entry.tokensBefore };
+	if (entry.type === "compaction") {
+		const idleMs = (entry.details as Partial<FastCompactionDetails> | undefined)?.idleMs;
+		return {
+			...base,
+			summary: entry.summary,
+			tokensBefore: entry.tokensBefore,
+			...(idleMs !== undefined && { details: { idleMs } }),
+		};
+	}
 	if (entry.type !== "message" || entry.message.role !== "assistant") return base;
 	const { role, stopReason, usage } = entry.message;
 	const external = entry.message as { yanAntigravityTurn?: { context?: { used?: number } } };
@@ -638,6 +647,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					sessionId: session.sessionId,
 					sessionName: session.sessionName,
 					autoCompactionEnabled: session.autoCompactionEnabled,
+					idleCompactionPending: session.idleCompactionPending,
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
 				};
@@ -719,6 +729,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "set_auto_compaction": {
 				session.setAutoCompactionEnabled(command.enabled);
 				return success(id, "set_auto_compaction");
+			}
+
+			case "prepare_idle_compaction": {
+				return success(id, "prepare_idle_compaction", { status: await session.prepareIdleCompaction() });
 			}
 
 			case "set_runtime_config": {
