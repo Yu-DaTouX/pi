@@ -23,6 +23,7 @@ import type {
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import { acceptHostCodex, bindHostCodex, hostCodex } from "../../core/host-codex.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
@@ -469,6 +470,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		if (hostCodex) bindHostCodex(session.modelRuntime, session.sessionId, output);
 		if (persistedRuntimeCompaction !== undefined) {
 			session.setRuntimeCompactionConfig(persistedRuntimeCompaction);
 		}
@@ -651,7 +653,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
 				};
-				return success(id, "get_state", state);
+				return success(id, "get_state", hostCodex ? { ...state, hostCodex: true } : state);
 			}
 
 			// =================================================================
@@ -1337,12 +1339,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				error(
 					undefined,
 					"parse",
-					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
+					hostCodex
+						? "Failed to parse command"
+						: `Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
 				),
 			);
 			await waitForRawStdoutBackpressure();
 			return;
 		}
+
+		if (hostCodex && acceptHostCodex(parsed)) return;
 
 		// Handle extension UI responses
 		if (

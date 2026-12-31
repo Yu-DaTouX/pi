@@ -263,13 +263,13 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			timestamp: Date.now(),
 		};
 
+		const apiKey = options?.apiKey;
 		try {
-			const apiKey = options?.apiKey;
 			if (!apiKey) {
 				throw new Error(`No API key for provider: ${model.provider}`);
 			}
 
-			const accountId = extractAccountId(apiKey);
+			const { accountId, principal } = extractCodexIdentity(apiKey);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
 				getDeclaredTools(normalizedContext.messages),
 				model.compat?.supportsOpenAIGrammarTools ?? false,
@@ -284,7 +284,10 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				grammarToolInputProperties,
 				configurationUpdateEffort,
 			);
-			const nextBody = await options?.onPayload?.(body, model);
+			// Neither callback may receive the authenticated options as its this value.
+			const { onPayload, onResponse } = options ?? {};
+			const baseUrl = model.baseUrl;
+			const nextBody = await onPayload?.(body, model);
 			if (nextBody !== undefined) {
 				body = nextBody as RequestBody;
 			}
@@ -327,7 +330,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					websocketStarted = false;
 					try {
 						await processWebSocketStream(
-							resolveCodexWebSocketUrl(model.baseUrl),
+							resolveCodexWebSocketUrl(baseUrl),
 							body,
 							websocketHeaders,
 							output,
@@ -343,7 +346,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							httpTimeoutMs,
 							websocketConnectTimeoutMs,
 							cacheSessionId,
-							accountId,
+							principal,
 							grammarToolInputProperties,
 							options,
 						);
@@ -374,9 +377,10 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						if (aborted || (isCodexNonTransportError(error) && !connectionLimitBeforeStart)) {
 							throw error;
 						}
+						const diagnosticError = formatThrownValue(error).includes(apiKey) ? new Error("[redacted]") : error;
 						appendAssistantMessageDiagnostic(
 							output,
-							createAssistantMessageDiagnostic("provider_transport_failure", error, {
+							createAssistantMessageDiagnostic("provider_transport_failure", diagnosticError, {
 								configuredTransport: transport,
 								...(websocketStarted ? {} : { fallbackTransport: "sse" }),
 								eventsEmitted: websocketStarted,
@@ -384,7 +388,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 								requestBytes: new TextEncoder().encode(bodyJson).byteLength,
 							}),
 						);
-						recordWebSocketFailure(cacheSessionId, error);
+						recordWebSocketFailure(cacheSessionId, diagnosticError);
 						if (websocketStarted) {
 							throw error;
 						}
@@ -418,7 +422,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						httpTimeoutMs !== undefined && httpTimeoutMs > 0 ? AbortSignal.timeout(httpTimeoutMs) : undefined;
 					const combinedSignal = combineAbortSignals([options?.signal, headerTimeoutSignal]);
 					try {
-						response = await (options?.fetch ?? globalThis.fetch)(resolveCodexUrl(model.baseUrl), {
+						response = await (options?.fetch ?? globalThis.fetch)(resolveCodexUrl(baseUrl), {
 							method: "POST",
 							headers: sseHeaders,
 							body: sseBody,
@@ -432,10 +436,13 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					} finally {
 						combinedSignal.cleanup();
 					}
-					await options?.onResponse?.(
-						{ status: response.status, headers: headersToRecord(response.headers) },
-						model,
-					);
+					if (onResponse) {
+						const headers = headersToRecord(response.headers);
+						for (const [key, value] of Object.entries(headers)) {
+							if (value.includes(apiKey)) delete headers[key];
+						}
+						await onResponse({ status: response.status, headers }, model);
+					}
 
 					if (response.ok) {
 						break;
@@ -504,7 +511,8 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			stream.end();
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			const message = formatProviderError(normalizeProviderError(error));
+			output.errorMessage = apiKey ? message.replaceAll(apiKey, "[redacted]") : message;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -1659,14 +1667,18 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 // Auth & Headers
 // ============================================================================
 
-function extractAccountId(token: string): string {
+function extractCodexIdentity(token: string): { accountId: string; principal: string } {
 	try {
 		const parts = token.split(".");
 		if (parts.length !== 3) throw new Error("Invalid token");
 		const payload = JSON.parse(atob(parts[1]));
 		const accountId = payload?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
 		if (!accountId) throw new Error("No account ID in token");
-		return accountId;
+		const user = payload[JWT_CLAIM_PATH].chatgpt_user_id ?? payload[JWT_CLAIM_PATH].user_id ?? payload.sub;
+		// Workspace ids are shared by multiple users. Never continue another member's socket.
+		if (user) return { accountId, principal: `${accountId.length}:${accountId}:${user}` };
+		const crypto = typeof process !== "undefined" ? process.getBuiltinModule?.("node:crypto") : undefined;
+		return { accountId, principal: crypto?.createHash("sha256").update(token).digest("hex") ?? uuidv7() };
 	} catch {
 		throw new Error("Failed to extract accountId from token");
 	}

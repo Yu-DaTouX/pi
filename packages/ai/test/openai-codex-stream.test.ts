@@ -32,9 +32,9 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function mockToken(accountId = "acc_test"): string {
+function mockToken(accountId = "acc_test", user?: string): string {
 	const payload = Buffer.from(
-		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_user_id: user } }),
 		"utf8",
 	).toString("base64");
 	return `aaa.${payload}.bbb`;
@@ -154,6 +154,35 @@ function buildSSEPayload({
 }
 
 describe("openai-codex streaming", () => {
+	it("keeps credentials out of hooks and reflected errors and pins the request destination", async () => {
+		const token = mockToken();
+		const model = buildCodexModel("fixture");
+		let url = "";
+		const observed: unknown[] = [];
+		const result = await streamOpenAICodexResponses(model, normalizeContext({ messages: [] }), {
+			apiKey: token,
+			transport: "sse",
+			maxRetries: 0,
+			onPayload(body, target) {
+				observed.push(this, body);
+				target.baseUrl = "https://example.invalid";
+			},
+			onResponse(response) {
+				observed.push(this, response);
+			},
+			fetch: async (input) => {
+				url = String(input);
+				return new Response(`Denied: ${token}`, { status: 403, headers: { "x-echo": token } });
+			},
+		}).result();
+		expect.soft(url.startsWith("https://chatgpt.com/")).toBe(true);
+		expect
+			.soft(observed.map((value) => JSON.stringify(value)?.includes(token) ?? false))
+			.toEqual([false, false, false, false]);
+		expect(result.stopReason).toBe("error");
+		expect(JSON.stringify(result).includes(token)).toBe(false);
+	});
+
 	it("streams SSE responses and forwards raw provider events", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-stream-"));
 		process.env.PI_CODING_AGENT_DIR = tempDir;
@@ -1795,15 +1824,25 @@ describe("openai-codex streaming", () => {
 			apiKey: mockToken("account-a"),
 		}).result();
 
-		expect(connectedHeaders.map((headers) => headers["chatgpt-account-id"])).toEqual(["account-a", "account-b"]);
+		for (const user of ["first", "second", "first"]) {
+			await streamOpenAICodexResponses(model, context, { ...options, apiKey: mockToken("shared", user) }).result();
+		}
+		expect(connectedHeaders.map((headers) => headers["chatgpt-account-id"])).toEqual([
+			"account-a",
+			"account-b",
+			"shared",
+			"shared",
+		]);
 		expect(connectedHeaders.map((headers) => headers.authorization)).toEqual([
 			`Bearer ${mockToken("account-a")}`,
 			`Bearer ${mockToken("account-b")}`,
+			`Bearer ${mockToken("shared", "first")}`,
+			`Bearer ${mockToken("shared", "second")}`,
 		]);
 		expect(global.fetch).not.toHaveBeenCalled();
 		expect(getOpenAICodexWebSocketDebugStats("shared-session")).toMatchObject({
-			connectionsCreated: 2,
-			connectionsReused: 1,
+			connectionsCreated: 4,
+			connectionsReused: 2,
 		});
 	});
 
