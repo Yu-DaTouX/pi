@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "timers/promises";
 import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
+import { replaceFileSync } from "../utils/replace-file.ts";
 import { stripBom } from "../utils/text.ts";
 import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
 
@@ -78,6 +79,12 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		}
 	}
 
+	/** A failed write must not cost the credentials already stored, so the file is replaced, never truncated. */
+	private writeFile(content: string): void {
+		if (existsSync(this.authPath)) replaceFileSync(this.authPath, content);
+		else writeFileSync(this.authPath, content, AUTH_FILE_WRITE_OPTIONS);
+	}
+
 	private acquireLockSyncWithRetry(path: string): () => void {
 		const maxAttempts = 10;
 		const delayMs = 20;
@@ -105,7 +112,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
 			const { result, next } = fn(current);
 			if (next !== undefined) {
-				writeFileSync(this.authPath, next, AUTH_FILE_WRITE_OPTIONS);
+				this.writeFile(next);
 			}
 			return result;
 		} finally {
@@ -186,7 +193,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 			throwIfCompromised();
 			options?.signal?.throwIfAborted();
 			if (next !== undefined) {
-				writeFileSync(this.authPath, next, AUTH_FILE_WRITE_OPTIONS);
+				this.writeFile(next);
 			}
 			throwIfCompromised();
 			return result;

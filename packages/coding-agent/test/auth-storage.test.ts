@@ -1,4 +1,5 @@
 // vitest: isolated (AuthStorage shares read state with the first auth.json path a process opens, module-level)
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -174,6 +175,51 @@ describe("AuthStorage", () => {
 
 		expect(statSync(authJsonPath).mode & 0o777).toBe(0o660);
 	});
+
+	// A file size limit of 0 makes every write fail the way a full disk does, without needing a full disk.
+	test.skipIf(process.platform === "win32").each(["modify", "delete", "withLock"])(
+		"%s reports a failed write and keeps every stored credential",
+		(operation) => {
+			const stored = {
+				anthropic: { type: "oauth", access: "fake-access", refresh: "fake-refresh", expires: 1 },
+				openai: { type: "api_key", key: "fake-key" },
+			};
+			writeAuthJson(stored);
+			const source = new URL("../src/core/auth-storage.ts", import.meta.url).href;
+			const script = `
+				import { AuthStorage, FileAuthStorageBackend } from ${JSON.stringify(source)};
+				// The limit also sends a signal, on which proper-lockfile's exit hook ends a process that does not listen.
+				process.on("SIGXFSZ", () => {});
+				const [path, operation] = process.argv.slice(1);
+				const storage = AuthStorage.create(path);
+				try {
+					if (operation === "modify") await storage.modify("anthropic", async (c) => ({ ...c, access: "fake-new" }));
+					else if (operation === "delete") await storage.delete("anthropic");
+					else new FileAuthStorageBackend(path).withLock(() => ({ result: undefined, next: "{}" }));
+					console.log("written");
+				} catch (error) {
+					console.log(error.code);
+				}`;
+
+			const output = execFileSync(
+				"sh",
+				[
+					"-c",
+					'ulimit -f 0; exec "$0" "$@"',
+					process.execPath,
+					"--input-type=module",
+					"-e",
+					script,
+					authJsonPath,
+					operation,
+				],
+				{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+			);
+
+			expect(output.trim()).toBe("EFBIG");
+			expect(JSON.parse(readFileSync(authJsonPath, "utf8"))).toEqual(stored);
+		},
+	);
 
 	test("modify persists a credential while preserving unrelated external edits", async () => {
 		writeAuthJson({ anthropic: { type: "api_key", key: "old" } });
